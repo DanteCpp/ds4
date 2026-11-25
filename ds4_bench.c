@@ -51,6 +51,7 @@ typedef struct {
     int ctx_alloc;
     int step_incr;
     int gen_tokens;
+    int warmup_runs;
     int power_percent;
     uint32_t prefill_chunk;
     uint32_t ssd_streaming_cache_experts;
@@ -147,6 +148,9 @@ static const char *need_arg(int *i, int argc, char **argv, const char *opt) {
 }
 
 static ds4_backend parse_backend(const char *s, const char *opt) {
+#ifdef DS4_ASAHI_BUILD
+    if (!strcmp(s, "asahi")) return DS4_BACKEND_ASAHI;
+#endif
     if (!strcmp(s, "metal")) return DS4_BACKEND_METAL;
 #ifdef DS4_ROCM_BUILD
     if (!strcmp(s, "rocm")) return DS4_BACKEND_CUDA;
@@ -155,7 +159,9 @@ static ds4_backend parse_backend(const char *s, const char *opt) {
 #endif
     if (!strcmp(s, "cpu")) return DS4_BACKEND_CPU;
     fprintf(stderr, "ds4-bench: invalid value for %s: %s\n", opt, s);
-#ifdef DS4_ROCM_BUILD
+#ifdef DS4_ASAHI_BUILD
+    fprintf(stderr, "ds4-bench: valid native-build backends are: asahi, cpu\n");
+#elif defined(DS4_ROCM_BUILD)
     fprintf(stderr, "ds4-bench: valid backends are: metal, rocm, cpu\n");
 #else
     fprintf(stderr, "ds4-bench: valid backends are: metal, cuda, cpu\n");
@@ -164,7 +170,9 @@ static ds4_backend parse_backend(const char *s, const char *opt) {
 }
 
 static ds4_backend default_backend(void) {
-#ifdef DS4_NO_GPU
+#ifdef DS4_ASAHI_BUILD
+    return DS4_BACKEND_ASAHI;
+#elif defined(DS4_NO_GPU)
     return DS4_BACKEND_CPU;
 #elif defined(__APPLE__)
     return DS4_BACKEND_METAL;
@@ -221,6 +229,7 @@ static bench_config parse_options(int argc, char **argv) {
         .ctx_max = 32768,
         .step_incr = 2048,
         .gen_tokens = 128,
+        .warmup_runs = 0,
         .step_mul = 1.0,
     };
 
@@ -299,6 +308,8 @@ static bench_config parse_options(int argc, char **argv) {
             c.step_mul = parse_double_arg(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "--gen-tokens") || !strcmp(arg, "--tokens") || !strcmp(arg, "-n")) {
             c.gen_tokens = parse_nonnegative_int(need_arg(&i, argc, argv, arg), arg);
+        } else if (!strcmp(arg, "--warmup-runs")) {
+            c.warmup_runs = parse_nonnegative_int(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "--csv")) {
             c.csv_path = need_arg(&i, argc, argv, arg);
         } else if (!strcmp(arg, "--dump-frontier-logits-dir")) {
@@ -804,234 +815,249 @@ int main(int argc, char **argv) {
     const uint64_t snapshot_max_bytes = bench_snapshot_max_bytes();
     bool warned_large_snapshot = false;
     char err[256];
-    int previous = 0;
     int rc = 0;
 
-    for (int frontier = cfg.ctx_start; ; frontier = next_frontier(&cfg, frontier)) {
-        ds4_tokens prefix = {
-            .v = prompt.v,
-            .len = frontier,
-            .cap = frontier,
-        };
+    /* Replay the complete workload before measuring. Invalidating the session
+     * resets KV/prefix reuse on the next sync but retains the engine's weight
+     * cache and GPU allocations. A cache smaller than the working set can
+     * still miss after warm-up; those streaming costs belong in the result. */
+    for (int run = 0; ; run++) {
+        const bool measuring = run == cfg.warmup_runs;
+        const double warmup_t0 = bench_now_sec();
+        int previous = 0;
+        if (run > 0) ds4_session_invalidate(session);
+        if (measuring) fprintf(stderr, "ds4-bench: measurement begin after %d untimed warm-up runs\n", cfg.warmup_runs);
+        else fprintf(stderr, "ds4-bench: warm-up %d/%d begin (excluded from CSV)\n", run + 1, cfg.warmup_runs);
 
-        const double prefill_t0 = bench_now_sec();
+        for (int frontier = cfg.ctx_start; ; frontier = next_frontier(&cfg, frontier)) {
+            ds4_tokens prefix = {
+                .v = prompt.v,
+                .len = frontier,
+                .cap = frontier,
+            };
+
+            const double prefill_t0 = bench_now_sec();
 #if defined(DS4_BENCH_HAVE_CUDA_PROFILER)
-        const bool cuda_profile_prefill =
-            getenv("DS4_BENCH_CUDA_PROFILE_PREFILL") != NULL &&
-            cudaProfilerStart && cudaProfilerStop;
-        if (cuda_profile_prefill) (void)cudaProfilerStart();
+            const bool cuda_profile_prefill =
+                measuring && getenv("DS4_BENCH_CUDA_PROFILE_PREFILL") != NULL &&
+                cudaProfilerStart && cudaProfilerStop;
+            if (cuda_profile_prefill) (void)cudaProfilerStart();
 #endif
-        const int prefill_rc =
-            ds4_session_sync(session, &prefix, err, sizeof(err));
+            const int prefill_rc =
+                ds4_session_sync(session, &prefix, err, sizeof(err));
 #if defined(DS4_BENCH_HAVE_CUDA_PROFILER)
-        if (cuda_profile_prefill) (void)cudaProfilerStop();
+            if (cuda_profile_prefill) (void)cudaProfilerStop();
 #endif
-        if (prefill_rc != 0) {
-            fprintf(stderr, "ds4-bench: prefill to %d failed: %s\n", frontier, err);
-            rc = 1;
-            break;
-        }
-        const double prefill_t1 = bench_now_sec();
-        const double prefill_sec = prefill_t1 - prefill_t0;
-        if (getenv("DS4_METAL_CB_TIMES"))
-            fprintf(stderr, "ds4-bench: prefill window mono %.1f .. %.1f ms\n",
-                    prefill_t0 * 1e3, prefill_t1 * 1e3);
-        const int prefill_tokens = frontier - previous;
+            if (prefill_rc != 0) {
+                fprintf(stderr, "ds4-bench: prefill to %d failed: %s\n", frontier, err);
+                rc = 1;
+                break;
+            }
+            const double prefill_t1 = bench_now_sec();
+            const double prefill_sec = prefill_t1 - prefill_t0;
+            if (getenv("DS4_METAL_CB_TIMES"))
+                fprintf(stderr, "ds4-bench: prefill window mono %.1f .. %.1f ms\n",
+                        prefill_t0 * 1e3, prefill_t1 * 1e3);
+            const int prefill_tokens = frontier - previous;
 
-        if (write_frontier_logits_json(&cfg, engine, session, frontier, previous) != 0) {
-            rc = 1;
-            break;
-        }
+            if (measuring && write_frontier_logits_json(&cfg, engine, session, frontier, previous) != 0) {
+                rc = 1;
+                break;
+            }
 
-        const bool need_restore_after_generation =
-            cfg.gen_tokens > 0 && frontier < cfg.ctx_max;
-        bool have_snapshot = false;
-        if (need_restore_after_generation && !distributed &&
-            getenv("DS4_BENCH_DISABLE_SNAPSHOT") == NULL) {
-            const uint64_t payload_bytes = ds4_session_payload_bytes(session);
-            const bool large_snapshot_forced =
-                getenv("DS4_BENCH_FORCE_SNAPSHOT") != NULL;
-            if (payload_bytes > snapshot_max_bytes && !large_snapshot_forced) {
-                if (!warned_large_snapshot) {
-                    fprintf(stderr,
-                            "ds4-bench: session payload snapshot is %.2f GiB, above the %.2f GiB benchmark limit; "
-                            "replaying prefixes instead (set DS4_BENCH_FORCE_SNAPSHOT=1 to force snapshots)\n",
-                            bytes_to_gib(payload_bytes),
-                            bytes_to_gib(snapshot_max_bytes));
-                    warned_large_snapshot = true;
+            const bool need_restore_after_generation =
+                cfg.gen_tokens > 0 && frontier < cfg.ctx_max;
+            bool have_snapshot = false;
+            if (need_restore_after_generation && !distributed &&
+                getenv("DS4_BENCH_DISABLE_SNAPSHOT") == NULL) {
+                const uint64_t payload_bytes = ds4_session_payload_bytes(session);
+                const bool large_snapshot_forced =
+                    getenv("DS4_BENCH_FORCE_SNAPSHOT") != NULL;
+                if (payload_bytes > snapshot_max_bytes && !large_snapshot_forced) {
+                    if (!warned_large_snapshot) {
+                        fprintf(stderr,
+                                "ds4-bench: session payload snapshot is %.2f GiB, above the %.2f GiB benchmark limit; "
+                                "replaying prefixes instead (set DS4_BENCH_FORCE_SNAPSHOT=1 to force snapshots)\n",
+                                bytes_to_gib(payload_bytes),
+                                bytes_to_gib(snapshot_max_bytes));
+                        warned_large_snapshot = true;
+                    }
+                } else if (payload_bytes > 0) {
+                    if (ds4_session_save_snapshot(session, &snap, err, sizeof(err)) != 0) {
+                        fprintf(stderr, "ds4-bench: snapshot at %d failed: %s\n", frontier, err);
+                        rc = 1;
+                        break;
+                    }
+                    have_snapshot = true;
                 }
-            } else if (payload_bytes > 0) {
-                if (ds4_session_save_snapshot(session, &snap, err, sizeof(err)) != 0) {
-                    fprintf(stderr, "ds4-bench: snapshot at %d failed: %s\n", frontier, err);
+            }
+
+            const double gen_t0 = bench_now_sec();
+            double gen_first_sec = 0.0;
+            double gen_steady_sec = 0.0;
+            int gen_first_tokens = 0;
+            int gen_done = 0;
+            int *gen_token_buf = cfg.show_output && cfg.gen_tokens > 0
+                ? malloc((size_t)cfg.gen_tokens * sizeof(gen_token_buf[0]))
+                : NULL;
+            int gen_token_count = 0;
+            int cuda_profile_start = -1;
+            int cuda_profile_tokens = 0;
+            const char *cuda_profile_range =
+                measuring ? getenv("DS4_BENCH_CUDA_PROFILE_RANGE") : NULL;
+            if (cuda_profile_range &&
+                (sscanf(cuda_profile_range, "%d:%d",
+                        &cuda_profile_start, &cuda_profile_tokens) != 2 ||
+                 cuda_profile_start < 0 || cuda_profile_tokens <= 0)) {
+                fprintf(stderr,
+                        "ds4-bench: invalid DS4_BENCH_CUDA_PROFILE_RANGE=%s "
+                        "(expected START_TOKEN:TOKEN_COUNT)\n",
+                        cuda_profile_range);
+                cuda_profile_start = -1;
+                cuda_profile_tokens = 0;
+            }
+            bool generation_stop = false;
+            while (gen_done < cfg.gen_tokens && !generation_stop) {
+                if (ds4_session_pos(session) + 1 >= ds4_session_ctx(session)) {
+                    fprintf(stderr, "ds4-bench: generation would exceed allocated context at frontier %d\n", frontier);
                     rc = 1;
                     break;
                 }
-                have_snapshot = true;
-            }
-        }
-
-        const double gen_t0 = bench_now_sec();
-        double gen_first_sec = 0.0;
-        double gen_steady_sec = 0.0;
-        int gen_first_tokens = 0;
-        int gen_done = 0;
-        int *gen_token_buf = cfg.show_output && cfg.gen_tokens > 0
-            ? malloc((size_t)cfg.gen_tokens * sizeof(gen_token_buf[0]))
-            : NULL;
-        int gen_token_count = 0;
-        int cuda_profile_start = -1;
-        int cuda_profile_tokens = 0;
-        const char *cuda_profile_range =
-            getenv("DS4_BENCH_CUDA_PROFILE_RANGE");
-        if (cuda_profile_range &&
-            (sscanf(cuda_profile_range, "%d:%d",
-                    &cuda_profile_start, &cuda_profile_tokens) != 2 ||
-             cuda_profile_start < 0 || cuda_profile_tokens <= 0)) {
-            fprintf(stderr,
-                    "ds4-bench: invalid DS4_BENCH_CUDA_PROFILE_RANGE=%s "
-                    "(expected START_TOKEN:TOKEN_COUNT)\n",
-                    cuda_profile_range);
-            cuda_profile_start = -1;
-            cuda_profile_tokens = 0;
-        }
-        bool generation_stop = false;
-        while (gen_done < cfg.gen_tokens && !generation_stop) {
-            if (ds4_session_pos(session) + 1 >= ds4_session_ctx(session)) {
-                fprintf(stderr, "ds4-bench: generation would exceed allocated context at frontier %d\n", frontier);
-                rc = 1;
-                break;
-            }
-            const int token = cfg.teacher_forced_decode
-                ? prompt.v[frontier + gen_done]
-                : ds4_session_argmax_excluding(session, eos);
-            if (token < 0) {
-                fprintf(stderr, "ds4-bench: failed to choose non-EOS token at frontier %d\n", frontier);
-                rc = 1;
-                break;
-            }
-            const double token_t0 = bench_now_sec();
+                const int token = cfg.teacher_forced_decode
+                    ? prompt.v[frontier + gen_done]
+                    : ds4_session_argmax_excluding(session, eos);
+                if (token < 0) {
+                    fprintf(stderr, "ds4-bench: failed to choose non-EOS token at frontier %d\n", frontier);
+                    rc = 1;
+                    break;
+                }
+                const double token_t0 = bench_now_sec();
 #if defined(DS4_BENCH_HAVE_CUDA_PROFILER)
-            if (gen_done == cuda_profile_start && cudaProfilerStart) {
-                (void)cudaProfilerStart();
-            }
+                if (gen_done == cuda_profile_start && cudaProfilerStart) {
+                    (void)cudaProfilerStart();
+                }
 #endif
-            int toks[17];
-            int ntok = 1;
-            if (speculative) {
-                const double spec_t0 = bench_now_sec();
-                ntok = ds4_session_eval_speculative_argmax(
-                    session, token, cfg.gen_tokens - gen_done, eos,
-                    toks, (int)(sizeof(toks) / sizeof(toks[0])),
-                    err, sizeof(err));
-                if (getenv("DS4_BENCH_SPEC_TRACE") && ntok > 0 && ntok < 17) {
-                    static double call_ms[17];
-                    static unsigned call_n[17];
-                    static unsigned calls_total;
-                    call_ms[ntok] += (bench_now_sec() - spec_t0) * 1e3;
-                    call_n[ntok]++;
-                    if (++calls_total % 32u == 0u) {
-                        fprintf(stderr, "ds4-bench: spec calls %u:", calls_total);
-                        for (int k = 1; k < 17; k++)
-                            if (call_n[k])
-                                fprintf(stderr, " %d-tok x%u avg %.1f ms", k, call_n[k], call_ms[k] / call_n[k]);
-                        fprintf(stderr, "\n");
+                int toks[17];
+                int ntok = 1;
+                if (speculative) {
+                    const double spec_t0 = bench_now_sec();
+                    ntok = ds4_session_eval_speculative_argmax(
+                        session, token, cfg.gen_tokens - gen_done, eos,
+                        toks, (int)(sizeof(toks) / sizeof(toks[0])),
+                        err, sizeof(err));
+                    if (getenv("DS4_BENCH_SPEC_TRACE") && ntok > 0 && ntok < 17) {
+                        static double call_ms[17];
+                        static unsigned call_n[17];
+                        static unsigned calls_total;
+                        call_ms[ntok] += (bench_now_sec() - spec_t0) * 1e3;
+                        call_n[ntok]++;
+                        if (++calls_total % 32u == 0u) {
+                            fprintf(stderr, "ds4-bench: spec calls %u:", calls_total);
+                            for (int k = 1; k < 17; k++)
+                                if (call_n[k])
+                                    fprintf(stderr, " %d-tok x%u avg %.1f ms", k, call_n[k], call_ms[k] / call_n[k]);
+                            fprintf(stderr, "\n");
+                        }
+                    }
+                    if (ntok < 0) {
+                        fprintf(stderr, "ds4-bench: DSpark decode at frontier %d failed: %s\n", frontier, err);
+                        rc = 1;
+                        break;
+                    }
+                    if (ntok == 0) {
+                        fprintf(stderr, "ds4-bench: DSpark decode at frontier %d accepted no tokens\n", frontier);
+                        rc = 1;
+                        break;
+                    }
+                } else {
+                    toks[0] = token;
+                    if (ds4_session_eval(session, token, err, sizeof(err)) != 0) {
+                        fprintf(stderr, "ds4-bench: decode at frontier %d failed: %s\n", frontier, err);
+                        rc = 1;
+                        break;
                     }
                 }
-                if (ntok < 0) {
-                    fprintf(stderr, "ds4-bench: DSpark decode at frontier %d failed: %s\n", frontier, err);
-                    rc = 1;
-                    break;
-                }
-                if (ntok == 0) {
-                    fprintf(stderr, "ds4-bench: DSpark decode at frontier %d accepted no tokens\n", frontier);
-                    rc = 1;
-                    break;
-                }
-            } else {
-                toks[0] = token;
-                if (ds4_session_eval(session, token, err, sizeof(err)) != 0) {
-                    fprintf(stderr, "ds4-bench: decode at frontier %d failed: %s\n", frontier, err);
-                    rc = 1;
-                    break;
-                }
-            }
 #if defined(DS4_BENCH_HAVE_CUDA_PROFILER)
-            if (cuda_profile_start >= 0 &&
-                gen_done + ntok >=
-                    cuda_profile_start + cuda_profile_tokens &&
-                cudaProfilerStop) {
-                (void)cudaProfilerStop();
-            }
+                if (cuda_profile_start >= 0 &&
+                    gen_done + ntok >=
+                        cuda_profile_start + cuda_profile_tokens &&
+                    cudaProfilerStop) {
+                    (void)cudaProfilerStop();
+                }
 #endif
-            const double token_t1 = bench_now_sec();
-            int cycle_tokens = 0;
-            for (int j = 0; j < ntok && gen_done < cfg.gen_tokens; j++) {
-                if (toks[j] == eos) {
-                    generation_stop = true;
+                const double token_t1 = bench_now_sec();
+                int cycle_tokens = 0;
+                for (int j = 0; j < ntok && gen_done < cfg.gen_tokens; j++) {
+                    if (toks[j] == eos) {
+                        generation_stop = true;
+                        break;
+                    }
+                    if (gen_token_buf) gen_token_buf[gen_token_count++] = toks[j];
+                    gen_done++;
+                    cycle_tokens++;
+                }
+                if (gen_first_tokens == 0) {
+                    gen_first_sec = token_t1 - token_t0;
+                    gen_first_tokens = cycle_tokens;
+                } else {
+                    gen_steady_sec += token_t1 - token_t0;
+                }
+            }
+            const double gen_t1 = bench_now_sec();
+            if (cfg.show_output && gen_token_buf && gen_token_count > 0) {
+                fprintf(stderr, "ds4-bench: %sgen[ctx=%d] decoded text: \"", measuring ? "" : "warm-up ", frontier);
+                for (int i = 0; i < gen_token_count; i++) {
+                    size_t tlen = 0;
+                    char *txt = ds4_token_text(engine, gen_token_buf[i], &tlen);
+                    if (txt) {
+                        fwrite(txt, 1, tlen, stderr);
+                        free(txt);
+                    }
+                }
+                fprintf(stderr, "\"\n");
+                fflush(stderr);
+            }
+            free(gen_token_buf);
+            if (rc != 0) break;
+
+            if (!need_restore_after_generation) {
+                /* Nothing later depends on the frontier state. */
+            } else if (distributed || !have_snapshot) {
+                if (ds4_session_sync(session, &prefix, err, sizeof(err)) != 0) {
+                    fprintf(stderr, "ds4-bench: replay restore at %d failed: %s\n", frontier, err);
+                    rc = 1;
                     break;
                 }
-                if (gen_token_buf) gen_token_buf[gen_token_count++] = toks[j];
-                gen_done++;
-                cycle_tokens++;
-            }
-            if (gen_first_tokens == 0) {
-                gen_first_sec = token_t1 - token_t0;
-                gen_first_tokens = cycle_tokens;
             } else {
-                gen_steady_sec += token_t1 - token_t0;
-            }
-        }
-        const double gen_t1 = bench_now_sec();
-        if (cfg.show_output && gen_token_buf && gen_token_count > 0) {
-            fprintf(stderr, "ds4-bench: gen[ctx=%d] decoded text: \"", frontier);
-            for (int i = 0; i < gen_token_count; i++) {
-                size_t tlen = 0;
-                char *txt = ds4_token_text(engine, gen_token_buf[i], &tlen);
-                if (txt) {
-                    fwrite(txt, 1, tlen, stderr);
-                    free(txt);
+                if (ds4_session_load_snapshot(session, &snap, err, sizeof(err)) != 0) {
+                    fprintf(stderr, "ds4-bench: restore at %d failed: %s\n", frontier, err);
+                    rc = 1;
+                    break;
                 }
             }
-            fprintf(stderr, "\"\n");
-            fflush(stderr);
+
+            const double gen_sec = gen_t1 - gen_t0;
+            const int gen_steady_tokens = gen_done > gen_first_tokens ?
+                gen_done - gen_first_tokens : 0;
+            if (measuring) fprintf(out,
+                    "%d,%d,%.2f,%d,%.2f,%.3f,%d,%.2f,%llu\n",
+                    frontier,
+                    prefill_tokens,
+                    prefill_sec > 0.0 ? (double)prefill_tokens / prefill_sec : 0.0,
+                    gen_done,
+                    gen_sec > 0.0 ? (double)gen_done / gen_sec : 0.0,
+                    gen_first_sec * 1000.0,
+                    gen_steady_tokens,
+                    gen_steady_sec > 0.0 ? (double)gen_steady_tokens / gen_steady_sec : 0.0,
+                    (unsigned long long)(have_snapshot ? snap.len : 0));
+            if (measuring) fflush(out);
+
+            previous = frontier;
+            if (frontier >= cfg.ctx_max) break;
         }
-        free(gen_token_buf);
-        if (rc != 0) break;
-
-        if (!need_restore_after_generation) {
-            /* Nothing later depends on the frontier state. */
-        } else if (distributed || !have_snapshot) {
-            if (ds4_session_sync(session, &prefix, err, sizeof(err)) != 0) {
-                fprintf(stderr, "ds4-bench: replay restore at %d failed: %s\n", frontier, err);
-                rc = 1;
-                break;
-            }
-        } else {
-            if (ds4_session_load_snapshot(session, &snap, err, sizeof(err)) != 0) {
-                fprintf(stderr, "ds4-bench: restore at %d failed: %s\n", frontier, err);
-                rc = 1;
-                break;
-            }
-        }
-
-        const double gen_sec = gen_t1 - gen_t0;
-        const int gen_steady_tokens = gen_done > gen_first_tokens ?
-            gen_done - gen_first_tokens : 0;
-        fprintf(out,
-                "%d,%d,%.2f,%d,%.2f,%.3f,%d,%.2f,%llu\n",
-                frontier,
-                prefill_tokens,
-                prefill_sec > 0.0 ? (double)prefill_tokens / prefill_sec : 0.0,
-                gen_done,
-                gen_sec > 0.0 ? (double)gen_done / gen_sec : 0.0,
-                gen_first_sec * 1000.0,
-                gen_steady_tokens,
-                gen_steady_sec > 0.0 ? (double)gen_steady_tokens / gen_steady_sec : 0.0,
-                (unsigned long long)(have_snapshot ? snap.len : 0));
-        fflush(out);
-
-        previous = frontier;
-        if (frontier >= cfg.ctx_max) break;
+        if (rc != 0 || measuring) break;
+        fprintf(stderr, "ds4-bench: warm-up %d/%d complete in %.3f s; retaining weight cache\n",
+                run + 1, cfg.warmup_runs, bench_now_sec() - warmup_t0);
     }
 
     if (out != stdout) fclose(out);

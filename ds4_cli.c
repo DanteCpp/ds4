@@ -218,6 +218,9 @@ static float parse_float_range(const char *s, const char *opt, float min, float 
 }
 
 static ds4_backend parse_backend(const char *s) {
+#ifdef DS4_ASAHI_BUILD
+    if (!strcmp(s, "asahi")) return DS4_BACKEND_ASAHI;
+#endif
     if (!strcmp(s, "metal")) return DS4_BACKEND_METAL;
 #ifdef DS4_ROCM_BUILD
     if (!strcmp(s, "rocm")) return DS4_BACKEND_CUDA;
@@ -226,7 +229,9 @@ static ds4_backend parse_backend(const char *s) {
 #endif
     if (!strcmp(s, "cpu")) return DS4_BACKEND_CPU;
     fprintf(stderr, "ds4: invalid backend: %s\n", s);
-#ifdef DS4_ROCM_BUILD
+#ifdef DS4_ASAHI_BUILD
+    fprintf(stderr, "ds4: valid native-build backends are: asahi, cpu\n");
+#elif defined(DS4_ROCM_BUILD)
     fprintf(stderr, "ds4: valid backends are: metal, rocm, cpu\n");
 #else
     fprintf(stderr, "ds4: valid backends are: metal, cuda, cpu\n");
@@ -235,7 +240,9 @@ static ds4_backend parse_backend(const char *s) {
 }
 
 static ds4_backend default_backend(void) {
-#ifdef DS4_NO_GPU
+#ifdef DS4_ASAHI_BUILD
+    return DS4_BACKEND_ASAHI;
+#elif defined(DS4_NO_GPU)
     return DS4_BACKEND_CPU;
 #elif defined(__APPLE__)
     return DS4_BACKEND_METAL;

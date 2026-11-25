@@ -1,0 +1,259 @@
+/* FP32 activation ports of metal/dense.metal and metal/moe.metal.
+ * Keep the Metal K partition and four-row IQ2/Q2 accumulators. Quantizing
+ * activations here changes the model, not merely the reduction precision. */
+#define GROUP_KERNEL(n) __attribute__((reqd_work_group_size(n,1,1))) kernel void
+static float metal_swiglu(float g,float u,global Args *a) {
+    float c=a->f[0];if(c>1e-6f){g=fmin(g,c);u=clamp(u,-c,c);}
+    return (g/(1.0f+model_exp(-g)))*u*(a->p[7]?P(7)[a->n[2]]:1.0f);
+}
+static void fp_q8_impl(global Args *a,bool pair,bool grouped,bool dual,bool hc,local float *sh) {
+    uint tid=get_local_id(0),lane=tid%32,sg=tid/32;
+    uint rowgroup=get_group_id(0),groups_per=(a->n[1]+1)/2;
+    bool second=dual&&rowgroup>=groups_per;
+    uint rows=second?a->n[4]:a->n[1];
+    if(second)rowgroup-=groups_per;
+    uint group=grouped?rowgroup/groups_per:0,r0=(grouped?rowgroup%groups_per:rowgroup)*2;
+    global float *out=(global float*)(second?a->p[5]:a->p[0]);
+    uint n=a->n[0],nb=n/32;
+    global float *x=P(2)+group*n;
+    global uchar *w=(global uchar*)(second?a->p[6]:(grouped?a->p[4+group]:a->p[1]));
+    global uchar *u=(global uchar*)a->p[6];
+    float g[2]={0,0},v[2]={0,0};
+    for(uint b=sg*8+lane/4;b<nb;b+=32) {
+        uint j=(lane%4)*8;
+        float4 x0=vload4(0,x+b*32+j),x1=vload4(0,x+b*32+j+4);
+        for(uint r=0;r<2;r++)if(r0+r<rows) {
+            global uchar *wg=w+((ulong)(r0+r)*nb+b)*34;
+            float4 q0=convert_float4(vload4(0,(global char*)wg+2+j));
+            float4 q1=convert_float4(vload4(0,(global char*)wg+6+j));
+            float s=0;
+            for(uint k=0;k<4;k++)s=fma(q0[k],x0[k],s);
+            for(uint k=0;k<4;k++)s=fma(q1[k],x1[k],s);
+            g[r]=fma(s,convert_float(*(global half*)wg),g[r]);
+            if(pair) {
+                global uchar *wu=u+((ulong)(r0+r)*nb+b)*34;
+                q0=convert_float4(vload4(0,(global char*)wu+2+j));
+                q1=convert_float4(vload4(0,(global char*)wu+6+j));s=0;
+                for(uint k=0;k<4;k++)s=fma(q0[k],x0[k],s);
+                for(uint k=0;k<4;k++)s=fma(q1[k],x1[k],s);
+                v[r]=fma(s,convert_float(*(global half*)wu),v[r]);
+            }
+        }
+    }
+    for(uint r=0;r<2;r++) {
+        float s=sub_group_reduce_add(g[r]),t=pair?sub_group_reduce_add(v[r]):0;
+        if(!lane){sh[r*4+sg]=s;if(pair)sh[8+r*4+sg]=t;}
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if(!sg)for(uint r=0;r<2;r++) {
+        float s=sub_group_reduce_add(lane<4?sh[r*4+lane]:0);
+        float t=pair?sub_group_reduce_add(lane<4?sh[8+r*4+lane]:0):0;
+        if(!lane&&r0+r<rows) {
+            if(hc)for(uint h=0;h<4;h++) {
+                float v=s*P(4)[4+h];
+                for(uint src=0;src<4;src++)v=fma(P(4)[8+h+src*4],P(3)[src*a->n[5]+r0+r],v);
+                out[h*a->n[5]+r0+r]=v;
+            }
+            else out[group*rows+r0+r]=pair?metal_swiglu(s,t,a):s;
+        }
+    }
+}
+GROUP_KERNEL(128) fp_q8(global Args *a){local float sh[16];fp_q8_impl(a,false,false,false,false,sh);}
+GROUP_KERNEL(128) fp_pair_q8(global Args *a){local float sh[16];fp_q8_impl(a,true,false,false,false,sh);}
+GROUP_KERNEL(128) fp_group_q8(global Args *a){local float sh[16];fp_q8_impl(a,false,true,false,false,sh);}
+GROUP_KERNEL(128) fp_q8_dual(global Args *a){local float sh[16];fp_q8_impl(a,false,false,true,false,sh);}
+/* The same 2048-byte grid and 128-byte sign table as Metal. One load of
+ * each activation feeds all four rows and both gate/up accumulators. */
+static void iq2_table(global uchar *src,local uchar *table) {
+    for(uint i=get_local_id(0);i<2176;i+=get_local_size(0))table[i]=src[i];
+    barrier(CLK_LOCAL_MEM_FENCE);
+}
+static float fp_iq2_block(global uchar *w,private float *x,local uchar *table,uint part) {
+    global uchar *p=w+2+part*8;
+    uint aux=(uint)p[4]|((uint)p[5]<<8)|((uint)p[6]<<16)|((uint)p[7]<<24);
+    float s=0;
+    for(uint k=0;k<4;k++) {
+        local uchar *q=table+(uint)p[k]*8;
+        uint signs=table[2048+((aux>>(7*k))&127)];
+        for(uint j=0;j<8;j++)s=fma(x[k*8+j],(float)q[j]*((signs&(1u<<j))?-1.0f:1.0f),s);
+    }
+    return s*(convert_float(*(global half*)w)*(0.5f+(float)(aux>>28)));
+}
+static void fp_iq2_impl(global Args *a,bool pair,local uchar *table) {
+    uint tid=get_local_id(0),r0=get_group_id(0)*8+(tid/32)*4,lane=tid%32,nb=a->n[0]/256;
+    iq2_table((global uchar*)a->p[4],table);
+    float g[4]={0,0,0,0},u[4]={0,0,0,0};
+    for(uint b32=lane;b32<nb*8;b32+=32) {
+        float x[32];for(uint j=0;j<32;j++)x[j]=P(2)[b32*32+j];
+        for(uint r=0;r<4;r++)if(r0+r<a->n[1]) {
+            ulong off=((ulong)(r0+r)*nb+b32/8)*66;
+            g[r]+=fp_iq2_block((global uchar*)a->p[1]+off,x,table,b32%8);
+            if(pair)u[r]+=fp_iq2_block((global uchar*)a->p[6]+off,x,table,b32%8);
+        }
+    }
+    for(uint r=0;r<4;r++) {
+        float s=sub_group_reduce_add(g[r])*.25f,t=pair?sub_group_reduce_add(u[r])*.25f:0;
+        if(!lane&&r0+r<a->n[1])P(0)[r0+r]=pair?metal_swiglu(s,t,a):s;
+    }
+}
+GROUP_KERNEL(64) fp_iq2(global Args *a){local uchar table[2176];fp_iq2_impl(a,false,table);}
+GROUP_KERNEL(64) fp_pair_iq2(global Args *a){local uchar table[2176];fp_iq2_impl(a,true,table);}
+/* One lane processes 8 values in each of four 32-value planes. Packed
+ * uint16 masks match Metal, including the scale/minimum accumulation order. */
+static float fp_q2_block(global uchar *w,global float *x,uint lane) {
+    uint iq=(lane%8)/4,ir=lane%4,is=ir/2;
+    global uchar *sc=w+8*iq+is;
+    global ushort *qs=(global ushort*)(w+16)+16*iq+4*ir;
+    x+=128*iq+8*ir;
+    float4 sy=0,ac1=0,ac2=0;
+    for(uint i=0;i<8;i++)sy+=(float4)(x[i],x[i+32],x[i+64],x[i+96]);
+    for(uint i=0;i<8;i+=2) {
+        uint q=qs[i/2];
+        ac1=fma((float4)(x[i],x[i+32],x[i+64],x[i+96]),convert_float4((uint4)(q&3,q&12,q&48,q&192)),ac1);
+        ac2=fma((float4)(x[i+1],x[i+33],x[i+65],x[i+97]),convert_float4((uint4)(q&768,q&3072,q&12288,q&49152)),ac2);
+    }
+    float4 v=ac1+ac2*(1.0f/256.0f);
+    float d=convert_float(*(global half*)(w+80)),m=convert_float(*(global half*)(w+82))*(1.0f/16.0f);
+    float pos=((v.x*(sc[0]&15)+v.y*(sc[2]&15)*.25f)+v.z*(sc[4]&15)*.0625f)+v.w*(sc[6]&15)*.015625f;
+    float neg=((sy.x*(sc[0]&240)+sy.y*(sc[2]&240))+sy.z*(sc[4]&240))+sy.w*(sc[6]&240);
+    return d*pos-m*neg;
+}
+KERNEL fp_q2(global Args *a) {
+    uint r0=get_group_id(0)*4,lane=get_local_id(0),nb=a->n[0]/256;
+    float s[4]={0,0,0,0};
+    for(uint b=lane/8;b<nb;b+=4)for(uint r=0;r<4;r++)if(r0+r<a->n[1])
+        s[r]+=fp_q2_block((global uchar*)a->p[1]+((ulong)(r0+r)*nb+b)*84,P(2)+b*256,lane);
+    for(uint r=0;r<4;r++) {
+        float v=sub_group_reduce_add(s[r]);
+        if(!lane&&r0+r<a->n[1])P(0)[r0+r]=v;
+    }
+}
+/* Metal's six-slot gate/up launch and sum6 down projection. All accumulators
+ * remain live across expert slots; there is only one final SIMD reduction. */
+GROUP_KERNEL(64) fp_moe_gate(global Args *a) {
+    uint tid=get_local_id(0),group=(uint)get_group_id(0),groups=(a->n[1]+7)/8,e=group/groups,r0=(group%groups)*8+(tid/32)*4;
+    if(!(a->n[2]&(1u<<e)))return;
+    local uchar table[2176];iq2_table((global uchar*)a->p[16],table);
+    uint lane=tid%32,nb=a->n[0]/256;
+    float g[4]={0,0,0,0},u[4]={0,0,0,0};
+    for(uint b32=lane;b32<nb*8;b32+=32) {
+        float x[32];for(uint j=0;j<32;j++)x[j]=P(2)[b32*32+j];
+        for(uint r=0;r<4;r++)if(r0+r<a->n[1]) {
+            ulong off=((ulong)(r0+r)*nb+b32/8)*66;
+            g[r]+=fp_iq2_block((global uchar*)a->p[4+e*2]+off,x,table,b32%8);
+            u[r]+=fp_iq2_block((global uchar*)a->p[5+e*2]+off,x,table,b32%8);
+        }
+    }
+    for(uint r=0;r<4;r++) {
+        float s=sub_group_reduce_add(g[r])*.25f,t=sub_group_reduce_add(u[r])*.25f;
+        if(!lane&&r0+r<a->n[1]) {
+            float c=a->f[0];if(c>1e-6f){s=fmin(s,c);t=clamp(t,-c,c);}
+            P(0)[e*a->n[1]+r0+r]=(s/(1+model_exp(-s)))*t*P(3)[e];
+        }
+    }
+}
+KERNEL fp_moe_down(global Args *a) {
+    uint r0=get_group_id(0)*4,lane=get_local_id(0),nb=a->n[0]/256;
+    float s[4]={0,0,0,0};
+    for(uint e=0;e<6;e++)for(uint b=lane/8;b<nb;b+=4)for(uint r=0;r<4;r++)if(r0+r<a->n[1])
+        s[r]+=fp_q2_block((global uchar*)a->p[4+e]+((ulong)(r0+r)*nb+b)*84,P(2)+e*a->n[0]+b*256,lane);
+    for(uint r=0;r<4;r++) {
+        float v=sub_group_reduce_add(s[r]);
+        if(!lane&&r0+r<a->n[1])P(0)[r0+r]=v;
+    }
+}
+/* Vector F16/F32 dense projections (HC, router and compressors), matching
+ * dense.metal's NF=16, NSG=8, NR0=2 K distribution. */
+static void fp_small_impl(global Args *a,bool dual,bool normalize,local float *sh) {uint tid=get_local_id(0),lane=tid%32,sg=tid/32;
+    uint group=get_group_id(0),groups=(a->n[1]+1)/2;
+    bool second=dual&&group>=groups;
+    uint r0=(second?group-groups:group)*2,n=a->n[0],rows=second?a->n[4]:a->n[1];
+    global uchar *weights=(global uchar*)(second?a->p[6]:a->p[1]);
+    global float *out=(global float*)(second?a->p[5]:a->p[0]);
+    float inv=normalize?metal_rms_inv(P(2),n,a->f[0],sh):1.0f;
+    if(normalize)barrier(CLK_LOCAL_MEM_FENCE);
+    float sums[2]={0,0};
+    /* asm-eval variant: hoist loop-invariant Args reads and issue all
+     * weight/activation loads of an iteration before the first use. */
+    const bool f16=a->n[2]==1;
+    global const float *xp=P(2);
+    const uint rlast=rows?rows-1:0;
+    const ulong row0=(ulong)min(r0,rlast)*n,row1=(ulong)min(r0+1,rlast)*n;
+    for(uint b=sg*16+lane/2;b<n/32;b+=128) {
+        uint j=b*32+(lane%2)*16;
+        float4 x0=vload4(0,xp+j),x1=vload4(0,xp+j+4),x2=vload4(0,xp+j+8),x3=vload4(0,xp+j+12);
+        float4 w0,w1,w2,w3,v0,v1,v2,v3;
+        if(f16) {
+            global const half *h=(global const half*)weights;
+            w0=vload_half4(0,h+row0+j);w1=vload_half4(0,h+row0+j+4);w2=vload_half4(0,h+row0+j+8);w3=vload_half4(0,h+row0+j+12);
+            v0=vload_half4(0,h+row1+j);v1=vload_half4(0,h+row1+j+4);v2=vload_half4(0,h+row1+j+8);v3=vload_half4(0,h+row1+j+12);
+        } else {
+            global const float *f=(global const float*)weights;
+            w0=vload4(0,f+row0+j);w1=vload4(0,f+row0+j+4);w2=vload4(0,f+row0+j+8);w3=vload4(0,f+row0+j+12);
+            v0=vload4(0,f+row1+j);v1=vload4(0,f+row1+j+4);v2=vload4(0,f+row1+j+8);v3=vload4(0,f+row1+j+12);
+        }
+        x0*=inv;x1*=inv;x2*=inv;x3*=inv;
+        sums[0]+=((dot(w0,x0)+dot(w1,x1))+dot(w2,x2))+dot(w3,x3);
+        sums[1]+=((dot(v0,x0)+dot(v1,x1))+dot(v2,x2))+dot(v3,x3);
+    }
+    for(uint j=(n/32)*32+tid;j<n;j+=256)for(uint r=0;r<2;r++)if(r0+r<rows) {
+        ulong off=(ulong)(r0+r)*n+j;
+        sums[r]=fma(a->n[2]==1?convert_float(((global half*)weights)[off]):((global float*)weights)[off],P(2)[j]*inv,sums[r]);
+    }
+    for(uint r=0;r<2;r++){float v=sub_group_reduce_add(sums[r]);if(!lane)sh[r*8+sg]=v;}
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if(!sg)for(uint r=0;r<2;r++) {
+        float v=sub_group_reduce_add(lane<8?sh[r*8+lane]:0);
+        if(!lane&&r0+r<rows)out[r0+r]=v+(a->p[7]&&second?(a->n[6]==1?convert_float(H(7)[r0+r]):P(7)[r0+r]):0);
+    }
+}
+
+GROUP_KERNEL(256) fp_small(global Args *a){local float sh[16];fp_small_impl(a,false,false,sh);}
+/* At K=4096 each of the 256 threads consumes exactly 16 values. Keep
+ * the original two reductions and dot order, while using aligned vectors
+ * and reusing one activation vector across both output rows. */
+GROUP_KERNEL(256) fp_small_dual(global Args *a) {
+    local float partials[16];
+    uint rows = a->n[1];
+    if (a->n[0] != 4096 || a->n[2] != 1 || rows != a->n[4] ||
+        (rows & 1) || ((a->p[1] | a->p[6]) & 7) || (a->p[2] & 15)) {
+        fp_small_impl(a, true, false, partials);
+        return;
+    }
+    uint group = get_group_id(0);
+    bool second = group >= rows / 2;
+    uint row = 2 * (second ? group - rows / 2 : group);
+    uint tid = get_local_id(0), lane = tid % 32, sg = tid / 32;
+    global const half4 *w = (global const half4 *)(second ? a->p[6] : a->p[1]);
+    global const float4 *x = (global const float4 *)a->p[2];
+    w += row * 1024 + tid * 4;
+    float sum0 = 0, sum1 = 0;
+    for (uint j = 0; j < 4; j++) {
+        float4 input = x[tid * 4 + j];
+        sum0 += dot(convert_float4(w[j]), input);
+        sum1 += dot(convert_float4(w[1024 + j]), input);
+    }
+    sum0 = sub_group_reduce_add(sum0);
+    sum1 = sub_group_reduce_add(sum1);
+    if (!lane) {
+        partials[sg] = sum0;
+        partials[8 + sg] = sum1;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (!sg) {
+        global float *out = (global float *)(second ? a->p[5] : a->p[0]);
+        for (uint r = 0; r < 2; r++) {
+            float v = sub_group_reduce_add(lane < 8 ? partials[r*8 + lane] : 0);
+            if (!lane) {
+                float bias = 0;
+                if (second && a->p[7])
+                    bias = a->n[6] == 1 ? convert_float(H(7)[row+r]) : P(7)[row+r];
+                out[row+r] = v + bias;
+            }
+        }
+    }
+}
+
+GROUP_KERNEL(128) fp_q8_hc(global Args *a){local float sh[16];fp_q8_impl(a,false,false,false,true,sh);}
+
+GROUP_KERNEL(256) hc_mix(global Args *a){local float sh[32];fp_small_impl(a,false,true,sh);}

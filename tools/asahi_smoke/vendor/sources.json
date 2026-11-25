@@ -1,0 +1,32 @@
+[
+  {
+    "file": "LICENSE",
+    "url": "https://raw.githubusercontent.com/dougallj/applegpu/28dd80468d4a6c94fa4dac34ed488196f5fedc5f/LICENSE",
+    "sha256": "53fb6880ee8dd5ff3470ac16823d1d017e811a7e9fd731227169a2cf95da440e"
+  },
+  {
+    "file": "applegpu.py",
+    "url": "https://raw.githubusercontent.com/dougallj/applegpu/28dd80468d4a6c94fa4dac34ed488196f5fedc5f/applegpu.py",
+    "sha256": "986f6c6ec5547c5f61e357c7c0df614cb05b3382eed705d4ef7a79c4d3a2c46f"
+  },
+  {
+    "file": "assemble.py",
+    "url": "https://raw.githubusercontent.com/dougallj/applegpu/28dd80468d4a6c94fa4dac34ed488196f5fedc5f/assemble.py",
+    "sha256": "6954f39ea05462ba67b1bba93b101470210268e96b3c6de748909db38d940425"
+  },
+  {
+    "file": "disassemble.py",
+    "url": "https://raw.githubusercontent.com/dougallj/applegpu/28dd80468d4a6c94fa4dac34ed488196f5fedc5f/disassemble.py",
+    "sha256": "e7ef4908a0e35fb62c4c81b8f063f5235cec0221cd377fd3fdfe23981a0b86bd"
+  },
+  {
+    "file": "fma.py",
+    "url": "https://raw.githubusercontent.com/dougallj/applegpu/28dd80468d4a6c94fa4dac34ed488196f5fedc5f/fma.py",
+    "sha256": "bc342220f04fc20227d7915af3163bf116daa9e16c49d45da8d876c20f96d539"
+  },
+  {
+    "file": "srgb.py",
+    "url": "https://raw.githubusercontent.com/dougallj/applegpu/28dd80468d4a6c94fa4dac34ed488196f5fedc5f/srgb.py",
+    "sha256": "21aafd33b0134634ec5a7bd2ec38370b876658855e83d348fe0f3b4957068205"
+  }
+]

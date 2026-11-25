@@ -1,0 +1,104 @@
+/* Decode FlashAttention vector path from metal/flash_attn.metal: 32 split-K
+ * workgroups, 32-key blocks, FP16 Q/K/V loads, FP32 online softmax/value sums.
+ * Read the raw ring and compressed rows directly instead of staging a copy. */
+/* Keys 0..nr-1 are raw rows (start+r)%mod of P(2); the next nc are
+ * compressed rows of P(3), optionally masked by U(4). */
+typedef struct {uint nr,nc,start,mod;} flash_keys;
+static global float *flash_kv(global Args *a,flash_keys k,uint r) {
+    return r<k.nr?P(2)+((k.start+r)%k.mod)*512:P(3)+(r-k.nr)*512;
+}
+static bool flash_valid(global Args *a,flash_keys k,uint r) {
+    return r<k.nr+k.nc&&(r<k.nr||!a->p[4]||U(4)[r-k.nr]);
+}
+/* DeepSeek V4 decode attention has one shared 512-wide KV head for all 64
+ * query heads. Each workgroup owns one split and FA_HEADS heads: the KV tile
+ * is loaded, rounded to its FP16 storage value and staged in local memory
+ * once, then reused by every head (one SIMD group per head). Splits take
+ * FA_TILE-key tiles round-robin; the partial layout (head*32+split)*516 and
+ * flash_merge are unchanged. */
+#define FA_HEADS 4
+#define FA_TILE 4
+/* With n[4]=B>0 the launch covers B consecutive prefill tokens at positions
+ * n[6]+t, whose raw rows sit linearly in P(2) with token 0's row at n[2]
+ * (no ring wrap), compressed rows at ratio n[7]; Q and partials advance by
+ * n[5] floats and one 64x32x516 block per token. Each token's keys, tiles
+ * and splits are exactly those of its single-token launch. */
+GROUP_KERNEL(128) flash_attn(global Args *a) {
+    local half4 kvt[FA_TILE*128];
+    uint group=(uint)get_group_id(0),token=group/(32*64/FA_HEADS);group%=32*64/FA_HEADS;
+    uint split=group%32,head=(group/32)*FA_HEADS+get_local_id(0)/32;
+    uint tid=get_local_id(0),lane=tid%32;
+    flash_keys k={a->n[0],a->n[1],a->n[2],a->n[3]};
+    global float *qbase=P(1),*partials=P(0);
+    if(a->n[4]) {
+        uint pos=a->n[6]+token;
+        k.nr=min(pos+1,128u);k.nc=a->n[7]?(pos+1)/a->n[7]:0;
+        k.start=a->n[2]+token+1-k.nr;k.mod=0xffffffffu;
+        qbase+=(ulong)token*a->n[5];partials+=(ulong)token*64*32*516;
+    }
+    uint n=k.nr+k.nc;
+    float4 q[4],o[4];
+    for(uint i=0;i<4;i++){q[i]=storage_half4(vload4(0,qbase+head*512+lane*4+i*128));o[i]=0;}
+    float sum=0,mx=-0x1.fffffep+126f;
+    uint tiles=(n+FA_TILE-1)/FA_TILE;
+    for(uint t=split;t<tiles;t+=32) {
+        uint base=t*FA_TILE;
+        for(uint idx=tid;idx<FA_TILE*128;idx+=32*FA_HEADS) {
+            uint r=base+idx/128;float4 v=0;
+            if(flash_valid(a,k,r))v=vload4(0,flash_kv(a,k,r)+(idx%128)*4);
+            kvt[idx]=convert_half4_rte(v); /* real FP16 storage: not folded */
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        float s[FA_TILE];
+        for(uint c=0;c<FA_TILE;c++) {
+            float d=0;
+            for(uint i=0;i<4;i++)d+=dot(q[i],convert_float4(kvt[c*128+lane+i*32]));
+            s[c]=d;
+        }
+        float tmax=-INFINITY;
+        for(uint c=0;c<FA_TILE;c++) {
+            s[c]=flash_valid(a,k,base+c)?sub_group_reduce_add(s[c])*0.04419417382415922f:-INFINITY;
+            tmax=fmax(tmax,s[c]);
+        }
+        float next=fmax(mx,tmax),scale=exp(mx-next),psum=0;
+        for(uint c=0;c<FA_TILE;c++){s[c]=exp(s[c]-next);psum+=s[c];}
+        sum=fma(sum,scale,psum);mx=next;
+        for(uint i=0;i<4;i++) {
+            float4 acc=0;
+            for(uint c=0;c<FA_TILE;c++)acc=fma(convert_float4(kvt[c*128+lane+i*32]),(float4)(s[c]),acc);
+            o[i]=o[i]*scale+acc;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    if(!split) {
+        float next=fmax(mx,P(5)[head]),scale=exp(mx-next);
+        sum=fma(sum,scale,exp(P(5)[head]-next));mx=next;
+        for(uint i=0;i<4;i++)o[i]*=scale;
+    }
+    global float *dst=partials+(head*32+split)*516;
+    for(uint i=0;i<4;i++)vstore4(o[i],0,dst+lane*4+i*128);
+    if(!lane){dst[512]=sum;dst[513]=mx;}
+}
+/* n[2]=B>0: B tokens at positions n[0]+t, outputs advancing by n[3] floats. */
+GROUP_KERNEL(1024) flash_merge(global Args *a) {
+    uint head=get_group_id(0),lane=get_local_id(0)%32,sg=get_local_id(0)/32,token=head/64;head%=64;
+    uint pos=a->n[0]+token;global float *outbase=P(0)+(ulong)token*a->n[3];
+    global float *part=P(1)+(ulong)token*64*32*516+(head*32+lane)*516;
+    float mx=sub_group_reduce_max(part[513]),scale=exp(part[513]-mx);
+    float sum=sub_group_reduce_add(part[512]*scale),inv=sum==0?0:1.0f/sum;
+    for(uint i=sg;i<128;i+=32) {
+        float4 v=vload4(0,part+i*4)*scale;
+        v=(float4)(sub_group_reduce_add(v.x),sub_group_reduce_add(v.y),sub_group_reduce_add(v.z),sub_group_reduce_add(v.w));
+        if(!lane)vstore4(v*inv,0,outbase+head*512+i*4);
+    }
+    barrier(CLK_GLOBAL_MEM_FENCE);
+    if(a->n[1]&&get_local_id(0)<32) {
+        uint j=get_local_id(0);float theta=(float)pos;
+        for(uint k=0;k<j;k++)theta*=a->f[0];
+        float fs=a->f[1],angle=theta*fs;
+        if(fs!=1.0f){float mix=1.0f-clamp(((float)j-a->f[2])/fmax(.001f,a->f[3]-a->f[2]),0.0f,1.0f);angle=angle*(1-mix)+theta*mix;}
+        float2 sc=sincos_reduced(angle);global float *x=outbase+head*512+448+j*2;
+        float x0=x[0],x1=x[1];x[0]=x0*sc.y+x1*sc.x;x[1]=x1*sc.y-x0*sc.x;
+    }
+
+}

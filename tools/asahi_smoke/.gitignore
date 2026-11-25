@@ -1,0 +1,8 @@
+/probe
+/*.bin
+/q2.s
+/iq2.s
+/*_reduce.s
+/chain.s
+__pycache__/
+/results/

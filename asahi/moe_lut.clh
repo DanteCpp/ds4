@@ -1,0 +1,176 @@
+static float lut_sum8(float x) {
+    x += sub_group_shuffle_xor(x, 4);
+    x += sub_group_shuffle_xor(x, 2);
+    return x + sub_group_shuffle_xor(x, 1);
+}
+
+/* Collect the low bit of each byte, in little-endian order, into a nibble. */
+static uint q2_index(uint bytes) {
+    return ((bytes & 0x01010101u) * 0x01020408u) >> 24;
+}
+
+/* The setup dispatch writes one FP32 table per input group, shared by every
+ * output row (and both IQ2 projections). Both tables keep the GGUF layout. */
+KERNEL moe_lut_prepare(global Args *a) {
+    uint i = ID;
+    if (i >= a->n[0]) return;
+    if (a->n[1]) {
+        uint entry = i % 18, first = entry / 6, second = (entry / 2) % 3;
+        float2 x = vload2(i / 18, P(2));
+        float m0 = first == 0 ? 8.f : first == 1 ? 25.f : 43.f;
+        float m1 = second == 0 ? 8.f : second == 1 ? 25.f : 43.f;
+        P(0)[i] = fma(m0, x.s0, ((entry & 1) ? -m1 : m1) * x.s1);
+    } else {
+        float4 x = vload4(i / 16, P(2));
+        uint m = i % 16;
+        P(0)[i] = ((m & 1 ? x.s0 : 0) + (m & 2 ? x.s1 : 0)) +
+                  ((m & 4 ? x.s2 : 0) + (m & 8 ? x.s3 : 0));
+    }
+}
+
+GROUP_KERNEL(256) fp_moe_down_lut(global Args *a) {
+    uint tid = get_local_id(0), part = tid % 8;
+    uint row = get_group_id(0) * 32 + tid / 8;
+    uint cols = a->n[0], blocks = cols / 256;
+    float total = 0;
+    if (row < a->n[1]) for (uint e = 0; e < 6; ++e) {
+        global float *sums = P(17) + e * cols * 4;
+        global uchar *weights = (global uchar *)a->p[4 + e];
+        for (uint b = 0; b < blocks; ++b) {
+            global uchar *w = weights + ((ulong)row * blocks + b) * 84;
+            global uint *codes = (global uint *)(w + 16 + (part / 4) * 32);
+            float d = *(global half *)(w + 80), min_scale = *(global half *)(w + 82);
+            for (uint h = 0; h < 2; ++h) {
+                uint sc = w[2 * part + h];
+                float dot = 0, sum_x = 0;
+                for (uint i = 0; i < 4; ++i) {
+                    uint quartet = h * 4 + i;
+                    uint q = codes[quartet] >> ((part % 4) * 2);
+                    global float *table = sums + b * 1024 + (part * 8 + quartet) * 16;
+                    dot += fma(2.0f, table[q2_index(q >> 1)], table[q2_index(q)]);
+                    sum_x += table[15];
+                }
+                total += d * (sc & 15) * dot - min_scale * (sc >> 4) * sum_x;
+            }
+        }
+    }
+    total = lut_sum8(total);
+    if (part == 0 && row < a->n[1]) P(0)[row] = total;
+}
+
+/* One half-SIMD computes 16 output rows for one 16-weight scale group.
+ * Each lane holds one subset sum; the two nibbles select their source lanes.
+ * Transpose the partials in local memory for the final sum over scale groups. */
+static void q2_shuffle_rows(global Args *a, bool packed, local float *partials) {
+    uint tid = get_local_id(0), lane = tid % 32;
+    uint r0 = get_group_id(0) * 16, scale_group = tid / 16;
+    uint cols = a->n[0], blocks = cols / 256;
+    float total = 0;
+    for (uint e = 0; e < 6; ++e) {
+        global uchar *weights = (global uchar *)a->p[4 + e];
+        for (uint b = 0; b < blocks; ++b) {
+            uint valid = min(16u, a->n[1] - r0), slot = min(tid % 16, valid - 1);
+            global uchar *tile = weights + (ulong)r0 * blocks * 84;
+            global uchar *w;
+            uint sc;
+            uint4 qs = 0;
+            uint indices = 0;
+            if (packed) {
+                /* 16-row tile, tight tail. For each K block, store all half
+                 * scales, then sub-scales, then consecutive plane indices. */
+                tile += b * valid * 84;
+                uint i = scale_group * valid + slot;
+                w = tile + slot * 4;
+                sc = tile[4 * valid + i];
+                indices = ((global uint *)(tile + 20 * valid))[i];
+            } else {
+                w = tile + ((ulong)slot * blocks + b) * 84;
+                sc = w[scale_group];
+                qs = vload4(0, (global uint *)(w + 16 + (scale_group / 8) * 32 + (scale_group % 2) * 16));
+                qs >>= ((scale_group / 2) % 4) * 2;
+            }
+            global float *table = P(17) + (e * cols + b * 256 + scale_group * 16) * 4;
+            float dot = 0, sum_x = 0;
+            for (uint j = 0; j < 4; ++j) {
+                float entry = table[j * 16 + lane % 16];
+                uint lo = (lane & 16) + (packed ? (indices >> (8 * j)) & 15 : q2_index(qs[j]));
+                uint hi = (lane & 16) + (packed ? (indices >> (8 * j + 4)) & 15 : q2_index(qs[j] >> 1));
+                dot += fma(2.0f, sub_group_shuffle(entry, hi), sub_group_shuffle(entry, lo));
+                sum_x += sub_group_shuffle(entry, (lane & 16) + 15);
+            }
+            global half *dm = (global half *)(w + (packed ? 0 : 80));
+            float d = dm[0], min_scale = dm[1];
+            total += d * (sc & 15) * dot - min_scale * (sc >> 4) * sum_x;
+        }
+    }
+    partials[(tid % 16) * 16 + scale_group] = total;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    total = lut_sum8(partials[tid]);
+    total += sub_group_shuffle_xor(total, 8);
+    uint out_row = r0 + tid / 16;
+    if (tid % 16 == 0 && out_row < a->n[1]) P(0)[out_row] = total;
+}
+
+GROUP_KERNEL(256) fp_moe_down_lut_shuffle(global Args *a) {
+    local float partials[256];
+    q2_shuffle_rows(a, false, partials);
+}
+
+GROUP_KERNEL(256) fp_moe_down_lut_packed(global Args *a) {
+    local float partials[256];
+    q2_shuffle_rows(a, true, partials);
+}
+
+/* A SIMD reads 18 consecutive pair sums. Its lanes use independent indices
+ * for 32 rows, sharing each register table between gate and up. */
+GROUP_KERNEL(256) fp_moe_gate_lut(global Args *a) {
+    local uchar4 selectors[256];
+    local uchar sign_masks[128];
+    local float2 partials[256];
+    uint tid = get_local_id(0), lane = tid % 32, part = tid / 32;
+    uint e = get_group_id(1), r0 = get_group_id(0) * 32, row = r0 + lane;
+    if (!(a->n[2] & (1u << e))) return;
+    global uchar *grid = (global uchar *)a->p[16];
+    uchar8 m = vload8(tid, grid) >> 4; /* 8, 25, 43 -> 0, 1, 2 */
+    selectors[tid] = m.even * (uchar)3 + m.odd;
+    if (tid < 128) sign_masks[tid] = grid[2048 + tid];
+    barrier(CLK_LOCAL_MEM_FENCE);
+    uint blocks = a->n[0] / 256;
+    float2 totals = 0;
+    for (uint b = 0; b < blocks; ++b) {
+        ulong off = ((ulong)(row < a->n[1] ? row : 0) * blocks + b) * 66;
+        global uchar *wg = (global uchar *)a->p[4 + 2 * e] + off;
+        global uchar *wu = (global uchar *)a->p[5 + 2 * e] + off;
+        ushort4 gate = vload4(0, (global ushort *)(wg + 2 + part * 8));
+        ushort4 up = vload4(0, (global ushort *)(wu + 2 + part * 8));
+        uint2 grids = (uint2)(gate.s0 | ((uint)gate.s1 << 16), up.s0 | ((uint)up.s1 << 16));
+        uint2 aux = (uint2)(gate.s2 | ((uint)gate.s3 << 16), up.s2 | ((uint)up.s3 << 16));
+        float2 dots = 0;
+        global float *pairs = P(17) + (b * 128 + part * 16) * 18;
+        for (uint k = 0; k < 4; ++k) {
+            uint2 idx = (grids >> (8 * k)) & 255;
+            uchar4 gidx = selectors[idx.s0], uidx = selectors[idx.s1];
+            uint2 sm = (aux >> (7 * k)) & 127;
+            uint2 signs = (uint2)(sign_masks[sm.s0], sign_masks[sm.s1]);
+            for (uint j = 0; j < 4; ++j) {
+                uint2 sign = signs >> (2 * j);
+                uint2 select = 2 * (uint2)(gidx[j], uidx[j]) + ((sign ^ (sign >> 1)) & 1);
+                float entry = pairs[(4 * k + j) * 18 + min(lane, 17u)];
+                float2 v = (float2)(sub_group_shuffle(entry, select.s0), sub_group_shuffle(entry, select.s1));
+                dots += as_float2(as_uint2(v) ^ (sign << 31));
+            }
+        }
+        float2 d = (float2)(*(global half *)wg, *(global half *)wu);
+        totals += dots * (d * (0.5f + convert_float2(aux >> 28)));
+    }
+    partials[lane * 8 + part] = totals;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    float2 v = partials[tid];
+    float gate = lut_sum8(v.s0) * .25f, up = lut_sum8(v.s1) * .25f;
+    uint out_row = r0 + tid / 8;
+    if (tid % 8 == 0 && out_row < a->n[1]) {
+        float c = a->f[0];
+        if (c > 1e-6f) { gate = fmin(gate, c); up = clamp(up, -c, c); }
+        P(0)[e * a->n[1] + out_row] = (gate / (1 + model_exp(-gate))) * up * P(3)[e];
+    }
+}

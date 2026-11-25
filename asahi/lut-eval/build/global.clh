@@ -1,0 +1,112 @@
+static float lut_sum8(float x) {
+    x += sub_group_shuffle_xor(x, 4);
+    x += sub_group_shuffle_xor(x, 2);
+    return x + sub_group_shuffle_xor(x, 1);
+}
+
+/* Collect the low bit of each byte, in little-endian order, into a nibble. */
+static uint q2_index(uint bytes) {
+    return ((bytes & 0x01010101u) * 0x01020408u) >> 24;
+}
+
+/* The setup dispatch writes one FP32 table per input group, shared by every
+ * output row (and both IQ2 projections). Both tables keep the GGUF layout. */
+KERNEL moe_lut_prepare(global Args *a) {
+    uint i = ID;
+    if (i >= a->n[0]) return;
+    if (a->n[1]) {
+        uint entry = i % 18, first = entry / 6, second = (entry / 2) % 3;
+        float2 x = vload2(i / 18, P(2));
+        float m0 = first == 0 ? 8.f : first == 1 ? 25.f : 43.f;
+        float m1 = second == 0 ? 8.f : second == 1 ? 25.f : 43.f;
+        P(0)[i] = fma(m0, x.s0, ((entry & 1) ? -m1 : m1) * x.s1);
+    } else {
+        float4 x = vload4(i / 16, P(2));
+        uint m = i % 16;
+        P(0)[i] = ((m & 1 ? x.s0 : 0) + (m & 2 ? x.s1 : 0)) +
+                  ((m & 4 ? x.s2 : 0) + (m & 8 ? x.s3 : 0));
+    }
+}
+
+GROUP_KERNEL(256) fp_moe_down_lut(global Args *a) {
+    uint tid = get_local_id(0), part = tid % 8;
+    uint row = get_group_id(0) * 32 + tid / 8;
+    uint cols = a->n[0], blocks = cols / 256;
+    float total = 0;
+    for (uint e = 0; e < 6; ++e) {
+        global float *sums = P(17) + e * cols * 4;
+        global uchar *weights = (global uchar *)a->p[4 + e];
+        for (uint b = 0; b < blocks; ++b) {
+            if (row < a->n[1]) {
+                global uchar *w = weights + ((ulong)row * blocks + b) * 84;
+                global uint *codes = (global uint *)(w + 16 + (part / 4) * 32);
+                float d = *(global half *)(w + 80), min_scale = *(global half *)(w + 82);
+                for (uint h = 0; h < 2; ++h) {
+                    uint sc = w[2 * part + h];
+                    float dot = 0, sum_x = 0;
+                    for (uint i = 0; i < 4; ++i) {
+                        uint quartet = h * 4 + i;
+                        uint q = codes[quartet] >> ((part % 4) * 2);
+                        global float *table = sums + b * 1024 + (part * 8 + quartet) * 16;
+                        dot += fma(2.0f, table[q2_index(q >> 1)], table[q2_index(q)]);
+                        sum_x += table[15];
+                    }
+                    total += d * (sc & 15) * dot - min_scale * (sc >> 4) * sum_x;
+                }
+            }
+        }
+    }
+    total = lut_sum8(total);
+    if (part == 0 && row < a->n[1]) P(0)[row] = total;
+}
+
+/* selectors[grid] supplies four indices in [0,8], one per pair of magnitudes.
+ * The first sign negates the whole pair; XOR of both signs selects subtraction. */
+static float iq2_pair_dot(global uchar *block, uint lane, global const float *pairs,
+                          local const uchar4 *selectors, local const uchar *sign_masks) {
+    uint k = lane % 4;
+    ushort4 packed = vload4(0, (global ushort *)(block + 2 + (lane / 4) * 8));
+    uint grids = packed.s0 | ((uint)packed.s1 << 16);
+    uint aux = packed.s2 | ((uint)packed.s3 << 16);
+    uchar4 indices = selectors[(grids >> (8 * k)) & 255];
+    uint signs = sign_masks[(aux >> (7 * k)) & 127];
+    float dot = 0;
+    for (uint j = 0; j < 4; ++j) {
+        uint sign = (signs >> (2 * j)) & 3;
+        uint index = 2 * indices[j] + ((sign ^ (sign >> 1)) & 1);
+        float value = pairs[j * 18 + index];
+        dot += (sign & 1) ? -value : value;
+    }
+    return dot * ((float)*(global half *)block * (0.5f + (aux >> 28)));
+}
+
+GROUP_KERNEL(128) fp_moe_gate_lut(global Args *a) {
+    uint tid = get_local_id(0), lane = tid % 32;
+    uint e = get_group_id(1), row = get_group_id(0) * 4 + tid / 32;
+    if (!(a->n[2] & (1u << e))) return;
+    local uchar4 selectors[256];
+    local uchar sign_masks[128];
+    global uchar *grid = (global uchar *)a->p[16];
+    for (uint i = tid; i < 256; i += 128) {
+        uchar8 m = vload8(i, grid) >> 4; /* 8, 25, 43 -> 0, 1, 2 */
+        selectors[i] = m.even * (uchar)3 + m.odd;
+    }
+    sign_masks[tid] = grid[2048 + tid];
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (row >= a->n[1]) return;
+    uint blocks = a->n[0] / 256;
+    float gate = 0, up = 0;
+    for (uint b = 0; b < blocks; ++b) {
+        ulong offset = ((ulong)row * blocks + b) * 66;
+        global float *table = P(17) + (b * 128 + lane * 4) * 18;
+        gate += iq2_pair_dot((global uchar *)a->p[4 + 2 * e] + offset, lane, table, selectors, sign_masks);
+        up += iq2_pair_dot((global uchar *)a->p[5 + 2 * e] + offset, lane, table, selectors, sign_masks);
+    }
+    gate = sub_group_reduce_add(gate) * .25f;
+    up = sub_group_reduce_add(up) * .25f;
+    if (lane == 0) {
+        float c = a->f[0];
+        if (c > 1e-6f) { gate = fmin(gate, c); up = clamp(up, -c, c); }
+        P(0)[e * a->n[1] + row] = (gate / (1 + model_exp(-gate))) * up * P(3)[e];
+    }
+}

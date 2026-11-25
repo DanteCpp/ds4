@@ -1,0 +1,13 @@
+run,mode,steady_tokens,steady_tokens_per_sec
+0,base,31,4.01
+1,iq2,31,5.46
+2,both,31,4.41
+3,both,31,4.16
+4,iq2,31,4.98
+5,base,31,5.33
+6,iq2,31,6.02
+7,both,31,5.97
+8,base,31,4.88
+9,base,31,5.82
+10,both,31,4.41
+11,iq2,31,4.65

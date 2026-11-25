@@ -1,0 +1,65 @@
+/* Paired-FP32 exp range reduction. Compensated arithmetic prevents the
+ * transcendental approximation from changing later activation-quantizer bins.
+ * A 32-way power-of-two table leaves a Taylor interval below 0.011. */
+static float2 ff_add(float2 a,float2 b) {
+    float s=a.x+b.x,v=s-a.x,e=((a.x-(s-v))+(b.x-v))+(a.y+b.y);
+    float hi=s+e;return(float2)(hi,e-(hi-s));
+}
+static float2 ff_mul(float2 a,float2 b) {
+    float p=a.x*b.x,e=fma(a.x,b.x,-p)+(a.x*b.y+a.y*b.x);
+    float hi=p+e;return(float2)(hi,e-(hi-p));
+}
+static float2 exp_table(uint i) {
+    switch(i) {
+    case 0: return (float2)(0x1.0000000000000p+0f,0x0.0p+0f);
+    case 1: return (float2)(0x1.059b0e0000000p+0f,-0x1.9d4f520000000p-25f);
+    case 2: return (float2)(0x1.0b55860000000p+0f,0x1.9f31220000000p-25f);
+    case 3: return (float2)(0x1.11301e0000000p+0f,-0x1.fdb4960000000p-25f);
+    case 4: return (float2)(0x1.172b840000000p+0f,-0x1.c157420000000p-27f);
+    case 5: return (float2)(0x1.1d48740000000p+0f,-0x1.d2e8ca0000000p-25f);
+    case 6: return (float2)(0x1.2387a60000000p+0f,0x1.ceac480000000p-25f);
+    case 7: return (float2)(0x1.29e9e00000000p+0f,-0x1.5c04240000000p-25f);
+    case 8: return (float2)(0x1.306fe00000000p+0f,0x1.4636e20000000p-25f);
+    case 9: return (float2)(0x1.371a740000000p+0f,-0x1.18aac60000000p-25f);
+    case 10: return (float2)(0x1.3dea640000000p+0f,0x1.8246840000000p-25f);
+    case 11: return (float2)(0x1.44e0860000000p+0f,0x1.8624b40000000p-30f);
+    case 12: return (float2)(0x1.4bfdae0000000p+0f,-0x1.593abc0000000p-25f);
+    case 13: return (float2)(0x1.5342b60000000p+0f,-0x1.2c56100000000p-25f);
+    case 14: return (float2)(0x1.5ab07e0000000p+0f,-0x1.5bd5ec0000000p-27f);
+    case 15: return (float2)(0x1.6247ec0000000p+0f,-0x1.f8b5500000000p-25f);
+    case 16: return (float2)(0x1.6a09e60000000p+0f,0x1.9fcef40000000p-26f);
+    case 17: return (float2)(0x1.71f75e0000000p+0f,0x1.1d8bee0000000p-25f);
+    case 18: return (float2)(0x1.7a11480000000p+0f,-0x1.829fd00000000p-25f);
+    case 19: return (float2)(0x1.82589a0000000p+0f,-0x1.accc7c0000000p-26f);
+    case 20: return (float2)(0x1.8ace540000000p+0f,0x1.15506e0000000p-27f);
+    case 21: return (float2)(0x1.93737c0000000p+0f,-0x1.e647440000000p-25f);
+    case 22: return (float2)(0x1.9c49180000000p+0f,0x1.51f8480000000p-27f);
+    case 23: return (float2)(0x1.a5503c0000000p+0f,-0x1.b83b540000000p-25f);
+    case 24: return (float2)(0x1.ae89fa0000000p+0f,-0x1.a94b140000000p-26f);
+    case 25: return (float2)(0x1.b7f7700000000p+0f,-0x1.a094380000000p-25f);
+    case 26: return (float2)(0x1.c199be0000000p+0f,-0x1.3d56b20000000p-27f);
+    case 27: return (float2)(0x1.cb720e0000000p+0f,-0x1.8837cc0000000p-27f);
+    case 28: return (float2)(0x1.d5818e0000000p+0f,-0x1.822dbc0000000p-27f);
+    case 29: return (float2)(0x1.dfc9740000000p+0f,-0x1.908c940000000p-25f);
+    case 30: return (float2)(0x1.ea4afa0000000p+0f,0x1.52486c0000000p-27f);
+    case 31: return (float2)(0x1.f507660000000p+0f,-0x1.246eb00000000p-26f);
+    }return(float2)(1,0);
+}
+static float model_exp(float x) {
+    if(x< -104)return 0;if(x>88.722839f)return INFINITY;
+    float2 z=ff_mul((float2)(x,0),(float2)(0x1.7154760000000p+5f,0x1.4ae0c00000000p-21f));
+    int k=convert_int_rte(z.x+z.y);
+    float2 r=ff_mul(ff_add(z,(float2)(-(float)k,0)),(float2)(0x1.62e4300000000p-6f,-0x1.05c6100000000p-34f));
+    float2 y=(float2)(0x1.6c16c20000000p-10f,-0x1.27d27e0000000p-35f);
+    y=ff_add(ff_mul(y,r),(float2)(0x1.1111120000000p-7f,-0x1.ddddde0000000p-32f));
+    y=ff_add(ff_mul(y,r),(float2)(0x1.5555560000000p-5f,-0x1.5555560000000p-30f));
+    y=ff_add(ff_mul(y,r),(float2)(0x1.5555560000000p-3f,-0x1.5555560000000p-28f));
+    y=ff_add(ff_mul(y,r),(float2)(0x1.0000000000000p-1f,0x0.0p+0f));
+    y=ff_add(ff_mul(y,r),(float2)(0x1.0000000000000p+0f,0x0.0p+0f));
+    y=ff_add(ff_mul(y,r),(float2)(0x1.0000000000000p+0f,0x0.0p+0f));
+    y=ff_mul(y,exp_table((uint)k&31));
+    int e=k>>5;float v=y.x+y.y;
+    if(e< -126)return (v*as_float((uint)(e+253)<<23))*0x1p-126f;
+    if(e>127)return INFINITY;
+    return v*as_float((uint)(e+127)<<23);
+}

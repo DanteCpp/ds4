@@ -1,0 +1,33 @@
+Explain the following independent topics clearly, using concrete examples and checking assumptions.
+
+Mathematics: Integrating a polynomial reverses differentiation. For a quadratic ax squared plus bx plus c, the antiderivative has cubic, quadratic, and linear terms and an arbitrary constant.
+
+Programming: A hash table maps keys to buckets. Collisions require a policy such as chaining or open addressing. Resizing changes bucket positions, while the logical key and value pairs remain unchanged.
+
+Español: Una biblioteca organiza los libros por tema y autor. Cuando una persona devuelve un libro, el sistema actualiza su disponibilidad y permite que otra persona lo reserve.
+
+Engineering: A feedback controller compares a measured value with a target. Delay, noise, and actuator limits affect the response. Test the system with small disturbances before changing its operating range.
+
+Creative writing: Rain tapped the workshop roof. Mara opened the wooden box and found a brass compass, a faded photograph, and a letter addressed to somebody who had left the island years earlier.
+
+Data analysis: Compare distributions as well as averages. A small number of extreme observations can shift the mean. Record missing values explicitly and keep validation data separate from the training sample.
+
+Français: Le train arrive à la gare au début de la soirée. Les voyageurs consultent le tableau des départs, retrouvent leurs bagages et cherchent le quai de leur prochaine correspondance.
+
+Algorithms: To merge two sorted arrays, compare their first remaining elements, append the smaller one, and advance that array's position. After one array is exhausted, append the remainder of the other.
+
+Biology: A controlled experiment changes one factor while tracking relevant outcomes. Replication helps distinguish an effect from random variation. A correlation alone does not establish the mechanism that caused it.
+
+中文：阅读一段文章时，先找出作者提出的问题，再分析支持结论的证据。如果数据不足，应当说明哪些部分仍然不确定，并提出可以验证假设的方法。
+
+Systems: An asynchronous read can run while a processor works on previously loaded data. Reusing an allocated buffer avoids repeated setup costs, but ownership must remain clear until every reader has finished.
+
+Cooking: Prepare the vegetables before heating the pan. Add ingredients in an order that accounts for their cooking times. Taste the sauce near the end and adjust its seasoning gradually.
+
+Python example: def count_words(words): result = {}; for word in words: result[word] = result.get(word, 0) + 1; return result. Rewrite this sketch with proper indentation and explain its time complexity.
+
+Geometry: A triangle's area equals half the product of a base and the corresponding perpendicular height. Rotating the triangle changes its position, but does not change its side lengths or area.
+
+Planning: Divide a project into independently verifiable milestones. Identify dependencies before assigning dates. Leave room for integration work and revise the schedule when measurements contradict earlier estimates.
+
+Deutsch: Die Gruppe sammelt zuerst unterschiedliche Vorschläge. Anschließend vergleicht sie Aufwand, Nutzen und offene Fragen. Eine Entscheidung wird mit ihren Annahmen dokumentiert, damit sie später überprüft werden kann.

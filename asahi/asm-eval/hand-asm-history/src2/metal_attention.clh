@@ -1,0 +1,89 @@
+/* Decode FlashAttention vector path from metal/flash_attn.metal: 32 split-K
+ * workgroups, 32-key blocks, FP16 Q/K/V loads, FP32 online softmax/value sums.
+ * Read the raw ring and compressed rows directly instead of staging a copy. */
+static global float *flash_kv(global Args *a,uint r) {
+    return r<a->n[0]?P(2)+((a->n[2]+r)%a->n[3])*512:P(3)+(r-a->n[0])*512;
+}
+static bool flash_valid(global Args *a,uint r) {
+    return r<a->n[0]+a->n[1]&&(r<a->n[0]||!a->p[4]||U(4)[r-a->n[0]]);
+}
+GROUP_KERNEL(128) flash_attn(global Args *a) {
+    local float weights[128],stats[8];local float4 output[512];
+    uint group=(uint)get_group_id(0),head=group/32,split=group%32;
+    uint tid=get_local_id(0),lane=tid%32,sg=tid/32,n=a->n[0]+a->n[1],nsg=1;
+    while(2*32*nsg*32<n&&nsg<4)nsg*=2;
+    float4 q[4],o[4];
+    for(uint i=0;i<4;i++){q[i]=storage_half4(vload4(0,P(1)+head*512+lane*4+i*128));o[i]=0;}
+    float sum=0,mx=-0x1.fffffep+126f;
+    if(sg<nsg)for(uint base=(split*nsg+sg)*32;base<n;base+=32*nsg*32) {
+        for(uint c=0;c<32;c++) {
+            float dotq=0;
+            if(flash_valid(a,base+c)) {
+                global float *kv=flash_kv(a,base+c)+lane*4;
+                for(uint i=0;i<4;i++)dotq+=dot(q[i],storage_half4(vload4(0,kv+i*128)));
+            }
+            dotq=sub_group_reduce_add(dotq)*0.04419417382415922f;
+            if(lane==c)weights[sg*32+c]=flash_valid(a,base+c)?dotq:-INFINITY;
+        }
+        sub_group_barrier(CLK_LOCAL_MEM_FENCE);
+        float score=weights[sg*32+lane],next=fmax(mx,sub_group_reduce_max(score));
+        float scale=exp(mx-next),prob=exp(score-next);
+        sum=fma(sum,scale,sub_group_reduce_add(prob));mx=next;
+        weights[sg*32+lane]=prob;
+        sub_group_barrier(CLK_LOCAL_MEM_FENCE);
+        float4 block[4];for(uint i=0;i<4;i++)block[i]=0;
+        for(uint c=0;c<32;c++)if(flash_valid(a,base+c)) {
+            global float *kv=flash_kv(a,base+c)+lane*4;float probc=weights[sg*32+c];
+            for(uint i=0;i<4;i++)block[i]=fma(storage_half4(vload4(0,kv+i*128)),(float4)(probc),block[i]);
+        }
+        for(uint i=0;i<4;i++)o[i]=o[i]*scale+block[i];
+        sub_group_barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    if(!sg&&!split) {
+        float next=fmax(mx,P(5)[head]),scale=exp(mx-next);
+        sum=fma(sum,scale,exp(P(5)[head]-next));mx=next;
+        for(uint i=0;i<4;i++)o[i]*=scale;
+    }
+    if(!lane){stats[sg*2]=sum;stats[sg*2+1]=mx;}
+    for(uint i=0;i<4;i++)output[sg*128+lane+i*32]=o[i];
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for(uint r=nsg/2;r;r/=2) {
+        if(sg<r) {
+            float m0=stats[sg*2+1],m1=stats[(sg+r)*2+1],m=fmax(m0,m1);
+            float s0=exp(m0-m),s1=exp(m1-m);
+            float den=stats[sg*2]*s0+stats[(sg+r)*2]*s1;
+            for(uint i=0;i<4;i++)output[sg*128+lane+i*32]=output[sg*128+lane+i*32]*s0+output[(sg+r)*128+lane+i*32]*s1;
+            /* All lanes have consumed the old statistics before lane zero
+             * replaces them for the next level of the group reduction. */
+            sub_group_barrier(CLK_LOCAL_MEM_FENCE);
+            if(!lane){stats[sg*2]=den;stats[sg*2+1]=m;}
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    if(!sg) {
+        global float *dst=P(0)+(head*32+split)*516;
+        for(uint i=0;i<4;i++)vstore4(output[lane+i*32],0,dst+lane*4+i*128);
+        if(!lane){dst[512]=stats[0];dst[513]=stats[1];}
+    }
+}
+GROUP_KERNEL(1024) flash_merge(global Args *a) {
+    uint head=get_group_id(0),lane=get_local_id(0)%32,sg=get_local_id(0)/32;
+    global float *part=P(1)+(head*32+lane)*516;
+    float mx=sub_group_reduce_max(part[513]),scale=exp(part[513]-mx);
+    float sum=sub_group_reduce_add(part[512]*scale),inv=sum==0?0:1.0f/sum;
+    for(uint i=sg;i<128;i+=32) {
+        float4 v=vload4(0,part+i*4)*scale;
+        v=(float4)(sub_group_reduce_add(v.x),sub_group_reduce_add(v.y),sub_group_reduce_add(v.z),sub_group_reduce_add(v.w));
+        if(!lane)vstore4(v*inv,0,P(0)+head*512+i*4);
+    }
+    barrier(CLK_GLOBAL_MEM_FENCE);
+    if(a->n[1]&&get_local_id(0)<32) {
+        uint j=get_local_id(0);float theta=(float)a->n[0];
+        for(uint k=0;k<j;k++)theta*=a->f[0];
+        float fs=a->f[1],angle=theta*fs;
+        if(fs!=1.0f){float mix=1.0f-clamp(((float)j-a->f[2])/fmax(.001f,a->f[3]-a->f[2]),0.0f,1.0f);angle=angle*(1-mix)+theta*mix;}
+        float2 sc=sincos_reduced(angle);global float *x=P(0)+head*512+448+j*2;
+        float x0=x[0],x1=x[1];x[0]=x0*sc.y+x1*sc.x;x[1]=x1*sc.y-x0*sc.x;
+    }
+
+}

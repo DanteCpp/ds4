@@ -1,0 +1,15 @@
+driver=asahi version=0.0.0
+gpu=G13C chip=6001 max_khz=1296000 vm=0x4000..0x7fffff8000
+allocation=PASS bytes=16777216 CPU_mapping=writeback GPU_mapping=read_write
+buffered_pread_into_GEM=PASS bytes=4194304 ms=0.839
+io_uring_setup=PASS result=0
+io_uring_register_GEM=FAIL result=-14 detail=Bad address
+io_uring_register_anonymous=PASS result=0
+O_DIRECT_into_GEM=PASS bytes=4194304 errno=0 detail=Success ms=0.345
+O_DIRECT_GEM_warm_storage_read_bytes=0 (success alone does not prove direct DMA)
+O_DIRECT_GEM_evicted bytes=4194304 ms=2.521 storage_read_bytes=4194304
+O_DIRECT_anonymous bytes=4194304 ms=0.798 storage_read_bytes=0
+io_uring_buffered_GEM_read=PASS bytes=4194304 ms=5.963 storage_read_bytes=4194304
+native_iq2_submit_wait_ms=1.160
+native_iq2_expert_matvec=PASS rows=2048 cols=4096 failed_rows=0 max_abs_error=1.09523535e-06 relative_l2=2.13308679e-07 source_offset=566127424
+matvec_scope=GPU_partial_dots_and_GPU_final_reduction synthetic_input=true

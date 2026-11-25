@@ -42,6 +42,10 @@
 #include <unistd.h>
 
 #include "ds4.h"
+#ifdef DS4_ASAHI_BUILD
+#include "ds4_asahi.h"
+#include "ds4_linux_memory.h"
+#endif
 #include "ds4_tool_text.h"
 #include "ds4_distributed.h"
 #include "ds4_image.h"
@@ -431,6 +435,9 @@ static bool ds4_backend_uses_graph(ds4_backend backend) {
 }
 
 static bool ds4_backend_supports_ssd_streaming(ds4_backend backend) {
+#ifdef DS4_ASAHI_BUILD
+    if (backend == DS4_BACKEND_ASAHI) return true;
+#endif
     if (backend == DS4_BACKEND_METAL) return true;
     if (backend == DS4_BACKEND_CUDA) {
 #if defined(DS4_ROCM_BUILD) || (!defined(DS4_NO_GPU) && !defined(__APPLE__))
@@ -1643,7 +1650,7 @@ static void ds4_expert_profile_init(const char *path, const char *hotlist_path) 
         g_expert_profile.caps[g_expert_profile.n_caps++] = cap;
     }
     fprintf(stderr,
-            "ds4: Metal expert locality profiler active (profile: %s, hotlist: %s)\n",
+            "ds4: expert locality profiler active (profile: %s, hotlist: %s)\n",
             g_expert_profile.path ? g_expert_profile.path : "disabled",
             g_expert_profile.hotlist_path ? g_expert_profile.hotlist_path : "disabled");
 }
@@ -1894,7 +1901,7 @@ static void ds4_expert_profile_write_hotlist_file(ds4_expert_profile *p) {
                 strerror(errno));
     } else {
         fprintf(stderr,
-                "ds4: wrote Metal expert hotlist to %s "
+                "ds4: wrote expert hotlist to %s "
                 "(%" PRIu64 " layer records, %" PRIu64 " selections)\n",
                 p->hotlist_path,
                 p->total_records,
@@ -1916,7 +1923,7 @@ static void ds4_expert_profile_close(void) {
         } else {
 
             fputs("{\n", fp);
-            fputs("  \"source\": \"ds4 Metal expert locality profile\",\n", fp);
+            fputs("  \"source\": \"ds4 expert locality profile\",\n", fp);
             fputs("  \"model\": ", fp);
             ds4_json_write_string(fp, p->model_name);
             fputs(",\n", fp);
@@ -1952,7 +1959,7 @@ static void ds4_expert_profile_close(void) {
                         strerror(errno));
             } else {
                 fprintf(stderr,
-                        "ds4: wrote Metal expert locality profile to %s "
+                        "ds4: wrote expert locality profile to %s "
                         "(%" PRIu64 " layer records, %" PRIu64 " selections)\n",
                         p->path,
                         p->total_records,
@@ -2390,6 +2397,9 @@ typedef struct {
 
 typedef struct ds4_model {
     int fd;
+#ifdef DS4_ASAHI_BUILD
+    ds4_asahi *asahi;
+#endif
     const uint8_t *map;
     uint64_t size;       /* Addressable weights, excluding disk-only n-grams. */
     uint64_t file_size;
@@ -2629,6 +2639,9 @@ static bool model_get_array(const ds4_model *m, const char *key, ds4_array_ref *
 
 static void model_close(ds4_model *m) {
     if (!m) return;
+#ifdef DS4_ASAHI_BUILD
+    ds4_asahi_close(m->asahi);
+#endif
     if (m->ngram_tensor && m->ngram_fd >= 0) close(m->ngram_fd);
     free(m->kv);
     free(m->tensors);
@@ -9529,6 +9542,7 @@ static void matmul_q8_0_pair_batch_worker(void *vctx, uint64_t r0, uint64_t r1) 
 
 /* Multiply selected Q8_0 rows by an activation that has already been quantized
  * once.  This avoids repeated activation quantization for paired projections. */
+
 static void matvec_q8_0_rows_prequant(
         float           * out,
         const ds4_model * m,
@@ -11622,6 +11636,7 @@ static void matvec_iq2_xxs_batch_accum_rows_worker(void *vctx, uint64_t row0, ui
         }
     }
 }
+
 
 /* Dispatch: call the right gate/up mid builder based on tensor type. */
 static void matvec_experts_mid_prequant(
@@ -60445,7 +60460,23 @@ ds4_context_memory ds4_context_memory_estimate_with_prefill_mode(
     (void)ssd_streaming;
     ds4_context_memory m = {0};
     uint32_t ctx = ctx_size > 0 ? (uint32_t)ctx_size : 1u;
-
+#ifdef DS4_ASAHI_BUILD
+    if(backend==DS4_BACKEND_ASAHI) {
+        m.raw_cap=128;m.comp_cap=ctx/4+1;
+        m.raw_bytes=(uint64_t)DS4_N_LAYER*128*512*4;
+        m.prefill_cap=ds4_prefill_cap_for_prompt(ctx,prefill_chunk);
+        /* Runtime/code and coefficients, one shared attention/head workspace,
+         * and less than 1 MiB of activations per configured prompt token. */
+        m.scratch_bytes=(70ull<<20)+(uint64_t)m.prefill_cap*(1ull<<20)+2ull*m.comp_cap*4;
+        for(unsigned il=0;il<DS4_N_LAYER;il++) {
+            unsigned r=ds4_layer_compress_ratio(il);if(!r)continue;
+            m.compressed_bytes+=(uint64_t)(ctx/r+1)*(512+(r==4?128:0))*4;
+            m.scratch_bytes+=(uint64_t)r*(r==4?4:1)*512*4*2;
+            if(r==4)m.scratch_bytes+=16*128*4*2;
+        }
+        m.total_bytes=m.raw_bytes+m.compressed_bytes+m.scratch_bytes;return m;
+    }
+#endif
     m.raw_cap = ds4_default_raw_cap(ctx);
     m.raw_bytes = (uint64_t)DS4_N_LAYER *
                   m.raw_cap *
@@ -60947,6 +60978,7 @@ const char *ds4_backend_name(ds4_backend backend) {
         return "cuda";
 #endif
     case DS4_BACKEND_CPU:   return "cpu";
+    case DS4_BACKEND_ASAHI: return "asahi";
     }
     return "unknown";
 }
@@ -61165,7 +61197,14 @@ typedef struct {
     uint8_t fingerprint[32];
 } ds4_vision_identity;
 
+#ifdef DS4_ASAHI_BUILD
+#include "ds4_asahi_graph.inc"
+#endif
+
 struct ds4_session {
+#ifdef DS4_ASAHI_BUILD
+    ds4_asahi_graph *asahi;
+#endif
     ds4_engine *engine;
     ds4_dist_session *distributed;
     uint64_t tp_session_id;
@@ -63509,6 +63548,12 @@ static uint64_t qwen4_payload_tensor_bytes(uint32_t rows, uint32_t mtp_rows);
 #endif
 
 uint64_t ds4_session_payload_bytes(ds4_session *s) {
+#ifdef DS4_ASAHI_BUILD
+    if(s&&s->asahi) {
+        if(!s->checkpoint_valid)return 0;
+        return DS4_SESSION_PAYLOAD_U32_FIELDS*4ull+s->checkpoint.len*4ull+DS4_N_VOCAB*4ull+s->asahi->used-s->asahi->state_begin;
+    }
+#endif
     if (s && !s->distributed && ds4_session_is_qwen4(s)) {
 #ifndef DS4_HAS_QWEN4_GPU
         return 0;
@@ -63898,6 +63943,18 @@ int ds4_session_save_payload(ds4_session *s, FILE *fp, char *err, size_t errlen)
         payload_set_err(err, errlen, "session has no valid checkpoint to save");
         return 1;
     }
+#ifdef DS4_ASAHI_BUILD
+    if(s->asahi) {
+        ds4_asahi_graph *g=s->asahi;uint64_t bytes=g->used-g->state_begin;
+        /* Native matrix prefill and Metal's RMS tree change the KV contract. */
+        uint32_t h[DS4_SESSION_PAYLOAD_U32_FIELDS]={DS4_SESSION_PAYLOAD_MAGIC,ds4_asahi_payload_version(g->a),
+            g->ctx,0,(uint32_t)bytes,(uint32_t)(bytes>>32),0,g->pos,ds4_model_normal_layer_count(),512,128,DS4_N_VOCAB,128};
+        for(unsigned i=0;i<DS4_SESSION_PAYLOAD_U32_FIELDS;i++)if(payload_write_u32(fp,h[i],err,errlen))return 1;
+        for(int i=0;i<s->checkpoint.len;i++)if(payload_write_u32(fp,s->checkpoint.v[i],err,errlen))return 1;
+        if(payload_write_bytes(fp,ag_host(g,g->logits),DS4_N_VOCAB*4ull,err,errlen))return 1;
+        return payload_write_bytes(fp,g->mem.cpu+g->state_begin,bytes,err,errlen);
+    }
+#endif
     if (s->distributed) {
         return ds4_dist_session_save_payload(s->distributed, s, fp, err, errlen);
     }
@@ -64257,6 +64314,30 @@ int ds4_session_load_payload(ds4_session *s, FILE *fp, uint64_t payload_bytes, c
     for (uint32_t i = 0; i < DS4_SESSION_PAYLOAD_U32_FIELDS; i++) {
         if (payload_read_u32(fp, &h[i], &remaining, err, errlen) != 0) return 1;
     }
+#ifdef DS4_ASAHI_BUILD
+    if(s->asahi) {
+        ds4_asahi_graph *g=s->asahi;uint64_t bytes=g->used-g->state_begin;
+        uint64_t saved_bytes=(uint64_t)h[4]|((uint64_t)h[5]<<32);
+        if(h[0]!=DS4_SESSION_PAYLOAD_MAGIC||h[1]!=ds4_asahi_payload_version(g->a)||h[2]!=g->ctx||saved_bytes!=bytes||
+           h[7]>g->ctx||h[8]!=ds4_model_normal_layer_count()||h[9]!=512||h[10]!=128||h[11]!=DS4_N_VOCAB||h[12]!=128||
+           remaining!=h[7]*4ull+DS4_N_VOCAB*4ull+bytes) {
+            payload_set_err(err,errlen,"Asahi checkpoint layout/context mismatch");return 1;
+        }
+        token_vec tokens={0};
+        for(unsigned i=0;i<h[7];i++) {
+            uint32_t token;
+            if(payload_read_u32(fp,&token,&remaining,err,errlen)||token>=DS4_N_VOCAB){token_vec_free(&tokens);return 1;}
+            token_vec_push(&tokens,token);
+        }
+        s->checkpoint_valid=false;
+        int rc=payload_read_bytes(fp,ag_host(g,g->logits),DS4_N_VOCAB*4ull,&remaining,err,errlen);
+        if(!rc)rc=payload_read_bytes(fp,g->mem.cpu+g->state_begin,bytes,&remaining,err,errlen);
+        if(rc){token_vec_free(&tokens);return 1;}
+        memcpy(s->logits,ag_host(g,g->logits),DS4_N_VOCAB*4ull);
+        token_vec_free(&s->checkpoint);s->checkpoint=tokens;g->pos=h[7];
+        s->checkpoint_valid=true;s->mtp_draft_valid=false;return 0;
+    }
+#endif
     if (h[0] != DS4_SESSION_PAYLOAD_MAGIC || h[1] != DS4_SESSION_PAYLOAD_VERSION) {
         payload_set_err(err, errlen, "unsupported session payload version");
         return 1;
@@ -66092,6 +66173,28 @@ int ds4_engine_generate_argmax(
         void              *emit_ud,
         ds4_session_progress_fn progress,
         void              *progress_ud) {
+#ifdef DS4_ASAHI_BUILD
+    if(e->backend==DS4_BACKEND_ASAHI) {
+        ds4_session *s=NULL;char err[256]={0};int rc=0,generated=0,evals=0;
+        double start=now_sec();
+        if(ds4_session_create(&s,e,ctx_size))return 1;
+        ds4_session_set_progress(s,progress,progress_ud);
+        if(ds4_session_sync(s,prompt,err,sizeof(err))){fprintf(stderr,"ds4: %s\n",err);ds4_session_free(s);return 1;}
+        double prefill=now_sec()-start;start=now_sec();
+        for(int i=0;i<n_predict&&ds4_session_pos(s)<ctx_size;i++) {
+            int token=ds4_session_argmax(s);if(token<0){rc=1;break;}
+            if(ds4_token_is_stop(e,token))break;
+            if(emit)emit(emit_ud,token);
+            generated++;
+            if(i+1==n_predict)break;
+            if(ds4_session_eval(s,token,err,sizeof(err))){fprintf(stderr,"ds4: %s\n",err);rc=1;break;}evals++;
+        }
+        double decode=now_sec()-start;
+        if(done)done(emit_ud);
+        ds4_log(stderr,DS4_LOG_TIMING,"ds4: prefill: %.2f t/s, generation: %.2f t/s (%d tokens)\n",prefill>0?prompt->len/prefill:0,decode>0?evals/decode:0,generated);
+        ds4_session_free(s);return rc;
+    }
+#endif
     const ds4_model *model = &e->model;
     const ds4_vocab *vocab = &e->vocab;
     const ds4_weights *weights = &e->weights;
@@ -71736,7 +71839,7 @@ static int ds4_engine_open_internal(ds4_engine **out,
     e->dspark_exact_sampling = opt->dspark_exact_sampling;
     e->cuda_tensor_parallel = opt->cuda_tensor_parallel;
     e->glm_tp_token_prefill = opt->tp.glm_token_prefill;
-    e->ssd_streaming = opt->ssd_streaming;
+    e->ssd_streaming = opt->ssd_streaming || opt->backend == DS4_BACKEND_ASAHI;
     e->ssd_streaming_cold = opt->ssd_streaming_cold;
     e->ssd_streaming_full_layers_set = opt->ssd_streaming_full_layers_set;
     e->distributed = opt->distributed;
@@ -71850,7 +71953,8 @@ static int ds4_engine_open_internal(ds4_engine **out,
 
     const bool graph_backend = ds4_backend_uses_graph(opt->backend);
     if (graph_backend) ds4_linux_graph_backend_set_oom_score(opt->backend);
-    model_open(&e->model, opt->model_path, graph_backend, !opt->inspect_only);
+    model_open(&e->model, opt->model_path, graph_backend,
+               !opt->inspect_only && opt->backend != DS4_BACKEND_ASAHI);
     if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_DEEPSEEK41 &&
         opt->vision_path && opt->vision_path[0] && e->backend != DS4_BACKEND_METAL) {
         fprintf(stderr, "ds4: V4.1 vision requires Metal\n");
@@ -71859,6 +71963,27 @@ static int ds4_engine_open_internal(ds4_engine **out,
         return 1;
     }
     config_validate_model(&e->model);
+    if (e->backend == DS4_BACKEND_ASAHI) {
+#ifndef DS4_ASAHI_BUILD
+        fprintf(stderr, "ds4: build native Asahi support with make asahi\n");
+        ds4_engine_close(e);
+        *out = NULL;
+        return 1;
+#else
+        if (DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_DEEPSEEK4 ||
+            DS4_MODEL_VARIANT != DS4_VARIANT_FLASH || load_slice ||
+            opt->tp.role != DS4_TP_NONE || opt->cuda_tensor_parallel ||
+            opt->distributed.role != DS4_DISTRIBUTED_NONE || opt->dspark ||
+            opt->glm_mtp || (opt->mtp_path && opt->mtp_path[0]) ||
+            e->power_percent != 100 || opt->ssd_streaming_cache_experts != 0) {
+            fprintf(stderr, "ds4: native Asahi requires V4 Flash, single-device execution, "
+                            "no speculation; specify cache size in GB, not expert count\n");
+            ds4_engine_close(e);
+            *out = NULL;
+            return 1;
+        }
+#endif
+    }
     if (ds4_model_is_qwen4() && !opt->inspect_only) {
         const bool backend_ok =
 #ifdef DS4_HAS_QWEN4_GPU
@@ -71999,11 +72124,11 @@ static int ds4_engine_open_internal(ds4_engine **out,
     const char *expert_hotlist_path = getenv("DS4_EXPERT_HOTLIST");
     if ((expert_profile_path && expert_profile_path[0]) ||
         (expert_hotlist_path && expert_hotlist_path[0])) {
-        if (e->backend == DS4_BACKEND_METAL) {
+        if (e->backend == DS4_BACKEND_METAL || e->backend == DS4_BACKEND_ASAHI) {
             ds4_expert_profile_init(expert_profile_path, expert_hotlist_path);
         } else {
             fprintf(stderr,
-                    "ds4: expert profile/hotlist is Metal-only for now; ignoring for %s backend\n",
+                    "ds4: expert profile/hotlist is available on Metal/Asahi; ignoring for %s backend\n",
                     ds4_backend_name(e->backend));
         }
     }
@@ -72311,7 +72436,8 @@ static int ds4_engine_open_internal(ds4_engine **out,
         *out = e;
         return 0;
     }
-    if (e->backend == DS4_BACKEND_CPU && !cpu_load_directional_steering(e)) {
+    if ((e->backend == DS4_BACKEND_CPU || e->backend == DS4_BACKEND_ASAHI) &&
+        !cpu_load_directional_steering(e)) {
         ds4_engine_close(e);
         *out = NULL;
         return 1;
@@ -73094,6 +73220,55 @@ static int ds4_engine_open_internal(ds4_engine **out,
     }
 #endif
 
+#ifdef DS4_ASAHI_BUILD
+    if (e->backend == DS4_BACKEND_ASAHI && !opt->inspect_only) {
+        for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
+            const ds4_layer_weights *l = &e->weights.layer[il];
+            if (l->ffn_gate_exps->type != DS4_TENSOR_IQ2_XXS ||
+                l->ffn_up_exps->type != DS4_TENSOR_IQ2_XXS ||
+                l->ffn_down_exps->type != DS4_TENSOR_Q2_K) {
+                fprintf(stderr, "ds4: native Asahi requires IQ2_XXS gate/up and Q2_K down experts\n");
+                ds4_engine_close(e);
+                *out = NULL;
+                return 1;
+            }
+        }
+        char err[256] = {0};
+        uint64_t available = 0;
+        const bool automatic_cache = !e->ssd_streaming_cache_bytes;
+        if (automatic_cache) e->ssd_streaming_cache_bytes = 24ull << 30;
+        /* Unified memory also backs the desktop, host KV and file cache.
+         * Keep the automatic budget conservative. An explicit budget is a
+         * user-selected ceiling; GPU buffers are allocated only on demand. */
+        if (automatic_cache && ds4_linux_nonmovable_memory(&available) &&
+            e->ssd_streaming_cache_bytes > available / 2) {
+            if (available / 2 < (16ull << 20)) {
+                fprintf(stderr, "ds4: insufficient available memory for the Asahi weight cache\n");
+                ds4_engine_close(e);
+                *out = NULL;
+                return 1;
+            }
+            e->ssd_streaming_cache_bytes = available / 2;
+            fprintf(stderr, "ds4: Asahi cache capped to %.2f GiB by available memory\n",
+                    e->ssd_streaming_cache_bytes / 1073741824.0);
+        }
+        e->model.asahi = ds4_asahi_open(e->model.fd, e->model.file_size,
+                                       e->ssd_streaming_cache_bytes, err, sizeof(err));
+        if (!e->model.asahi) {
+            fprintf(stderr, "ds4: %s\n", err);
+            ds4_engine_close(e);
+            *out = NULL;
+            return 1;
+        }
+        if (!ag_preload_weights(e->model.asahi, &e->weights,
+                                e->ssd_streaming_cold, e->ssd_streaming_preload_experts)) {
+            fprintf(stderr, "ds4: Asahi startup preload failed: %s\n", ds4_asahi_error(e->model.asahi));
+            ds4_engine_close(e);
+            *out = NULL;
+            return 1;
+        }
+    }
+#endif
     if (!opt->inspect_only) {
         ds4_engine_print_startup_memory(e, opt->context_size);
     }
@@ -74229,7 +74404,7 @@ static int ds4_session_tp_register(ds4_session *s) {
 
 int ds4_session_create(ds4_session **out, ds4_engine *e, int ctx_size) {
     if (!out || !e || ctx_size <= 0) return 1;
-    if (e->backend == DS4_BACKEND_CPU) {
+    if (e->backend == DS4_BACKEND_CPU || e->backend == DS4_BACKEND_ASAHI) {
         if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_GLM_DSA) {
             fprintf(stderr, "ds4: GLM sessions currently require a graph backend\n");
             return 1;
@@ -74247,8 +74422,17 @@ int ds4_session_create(ds4_session **out, ds4_engine *e, int ctx_size) {
         s->ctx_size = ctx_size;
         s->prefill_cap = ds4_prefill_cap_for_prompt(ctx_size,
                                                      e->prefill_chunk);
-        kv_cache_init(&s->cpu_cache, (uint32_t)ctx_size, 0);
-        cpu_decode_scratch_init(&s->cpu_scratch, (uint32_t)ctx_size);
+#ifdef DS4_ASAHI_BUILD
+        if(e->backend==DS4_BACKEND_ASAHI) {
+            if(e->directional_steering_dirs){fprintf(stderr,"ds4: native Asahi steering is not implemented\n");free(s);return 1;}
+            s->asahi=ag_create(&e->model,&e->weights,ctx_size,s->prefill_cap);
+            if(!s->asahi){fprintf(stderr,"ds4: Asahi graph: %s\n",ds4_asahi_error(e->model.asahi));free(s);return 1;}
+        } else
+#endif
+        {
+            kv_cache_init(&s->cpu_cache, (uint32_t)ctx_size, 0);
+            cpu_decode_scratch_init(&s->cpu_scratch, (uint32_t)ctx_size);
+        }
         s->logits = xmalloc((size_t)DS4_N_VOCAB * sizeof(s->logits[0]));
         s->sample_probs = xmalloc((size_t)DS4_N_VOCAB * sizeof(s->sample_probs[0]));
         if (!ds4_session_tp_register(s)) {
@@ -74710,6 +74894,9 @@ int ds4_session_create(ds4_session **out, ds4_engine *e, int ctx_size) {
 
 void ds4_session_free(ds4_session *s) {
     if (!s) return;
+#ifdef DS4_ASAHI_BUILD
+    ag_free(s->asahi);
+#endif
     if (s->glm_reserved_graph_bytes && s->engine) {
         s->engine->glm_session_graph_bytes -= s->glm_reserved_graph_bytes;
         s->engine->glm_session_count--;
@@ -76792,6 +76979,25 @@ static int ds4_session_sync_internal(ds4_session *s, const ds4_tokens *prompt, c
         return 0;
     }
 #endif
+#ifdef DS4_ASAHI_BUILD
+    if(s->asahi) {
+        if(!s->checkpoint_valid || prompt->len<s->checkpoint.len || !ds4_tokens_starts_with(prompt,&s->checkpoint)) {
+            if(!ag_reset(s->asahi)){snprintf(err,errlen,"%s",ds4_asahi_error(s->engine->model.asahi));return 1;}
+            s->checkpoint.len=0;s->checkpoint_valid=true;
+        }
+        for(int i=s->checkpoint.len;i<prompt->len;) {
+            if(ds4_session_cancelled(s)){snprintf(err,errlen,"interrupted");return DS4_SESSION_SYNC_INTERRUPTED;}
+            unsigned count=prompt->len-i;if(count>s->prefill_cap)count=s->prefill_cap;
+            if(!ag_prefill(s->asahi,prompt->v+i,count,s->logits)) {
+                s->checkpoint_valid=false;snprintf(err,errlen,"Asahi prefill at %d: %s",i,ds4_asahi_error(s->engine->model.asahi));return 1;
+            }
+            for(unsigned t=0;t<count;t++)token_vec_push(&s->checkpoint,prompt->v[i+t]);
+            i+=count;
+            if(s->progress)s->progress(s->progress_ud,"prefill_chunk",i,prompt->len);
+        }
+        s->checkpoint_valid=true;s->mtp_draft_valid=false;return 0;
+    }
+#endif
     if (ds4_session_is_cpu(s)) {
         ds4_engine *e = s->engine;
         if (s->checkpoint_valid &&
@@ -77900,11 +78106,17 @@ int ds4_session_common_prefix(ds4_session *s, const ds4_tokens *prompt) {
 
 int ds4_session_argmax(ds4_session *s) {
     if (!s || !s->checkpoint_valid || !s->logits) return -1;
+#ifdef DS4_ASAHI_BUILD
+    if(s->asahi)return ag_argmax(s->asahi);
+#endif
     return sample_argmax(s->logits, DS4_N_VOCAB);
 }
 
 int ds4_session_argmax_excluding(ds4_session *s, int excluded_id) {
     if (!s || !s->checkpoint_valid || !s->logits) return -1;
+#ifdef DS4_ASAHI_BUILD
+    if(s->asahi)return ag_argmax_excluding(s->asahi,excluded_id);
+#endif
     if (getenv("DS4_CPU_DISABLE_UNROLLED_ARGMAX") == NULL) {
         return argmax_f32_excluding_unrolled8(
                 s->logits, DS4_N_VOCAB, excluded_id);
@@ -77954,6 +78166,9 @@ int ds4_sample_logits(const float *logits, int n_vocab, float temperature,
 
 int ds4_session_sample(ds4_session *s, float temperature, int top_k, float top_p, float min_p, uint64_t *rng) {
     if (!s || !s->checkpoint_valid || !s->logits) return -1;
+#ifdef DS4_ASAHI_BUILD
+    if(s->asahi)return ag_sample(s->asahi,temperature,top_k,top_p,min_p,rng);
+#endif
     return sample_top_p_min_p(s->logits, DS4_N_VOCAB, temperature, top_k,
                               top_p, min_p, rng, s->sample_probs);
 }
@@ -78912,6 +79127,15 @@ static int ds4_session_eval_internal(ds4_session *s, int token, bool probe_mtp,
                                      err,
                                      errlen);
     }
+#ifdef DS4_ASAHI_BUILD
+    if(s->asahi) {
+        ds4_asahi_note_decode(s->asahi->a);
+        if(!ag_step(s->asahi,token,s->checkpoint.len,s->logits)) {
+            s->checkpoint_valid=false;snprintf(err,errlen,"Asahi decode: %s",ds4_asahi_error(s->engine->model.asahi));return 1;
+        }
+        token_vec_push(&s->checkpoint,token);s->checkpoint_valid=true;s->mtp_draft_valid=false;return 0;
+    }
+#endif
     if (ds4_session_is_cpu(s)) {
         ds4_engine *e = s->engine;
         forward_token_raw_swa_cpu_decode_scratch(s->logits,

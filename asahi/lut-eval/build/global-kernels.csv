@@ -1,0 +1,17 @@
+run,mode,kernel,median_us
+0,base,fp-moe-down,230.609375
+0,base,fp-moe-gate,633.984375
+1,both,fp-moe-down,270.8984375
+1,both,fp-moe-gate,740.2109375
+2,both,fp-moe-down,271.90625
+2,both,fp-moe-gate,709.6953125
+3,base,fp-moe-down,230.4296875
+3,base,fp-moe-gate,635.859375
+4,base,fp-moe-down,230.46875
+4,base,fp-moe-gate,635.375
+5,both,fp-moe-down,270.75
+5,both,fp-moe-gate,687.328125
+6,both,fp-moe-down,271.734375
+6,both,fp-moe-gate,723.421875
+7,base,fp-moe-down,230.296875
+7,base,fp-moe-gate,635.046875

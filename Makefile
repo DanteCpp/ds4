@@ -1419,3 +1419,138 @@ gguf-tools/quality-testing/score_official_verify.o: gguf-tools/quality-testing/s
 
 gguf-tools/quality-testing/score_official_verify: gguf-tools/quality-testing/score_official_verify.o ds4_verify_test_hooks.o $(filter-out ds4.o,$(CORE_OBJS)) rax.o ds4_gpu_args.o
 	$(if $(filter Darwin,$(UNAME_S)),$(CC) $(CFLAGS),$(DS4_LINK)) -o $@ $^ $(if $(filter Darwin,$(UNAME_S)),$(METAL_LDLIBS),$(DS4_LINK_LIBS))
+
+# Native Asahi builds are isolated from the Metal/CUDA/CPU executables.
+ASAHI_CFLAGS = $(CFLAGS) -DDS4_NO_GPU -DDS4_ASAHI_BUILD $(shell pkg-config --cflags libdrm liburing)
+ASAHI_CORE = asahi/engine.o asahi/runtime.o $(filter-out ds4_cpu.o,$(CPU_CORE_OBJS))
+ASAHI_LIBS = $(LDLIBS) $(shell pkg-config --libs libdrm liburing)
+
+.PHONY: asahi test-asahi-runtime
+asahi: ds4-asahi ds4-bench-asahi
+
+asahi/kernels.h: asahi/build_kernels.py tools/asahi_smoke/build_shaders.py tools/asahi_smoke/vendor/assemble.py tools/asahi_smoke/vendor/applegpu.py
+	python3 asahi/build_kernels.py
+
+asahi/graph_kernels.h: asahi/graph.cl asahi/exp.clh asahi/metal_matvec.clh asahi/moe_lut.clh asahi/metal_attention.clh asahi/parity_fusions.clh asahi/prefill.clh asahi/build_graph.py asahi/build_mma.py tools/asahi_smoke/vendor/applegpu.py ds4_asahi.h asahi/toolchain/build/src/asahi/clc/asahi_clc
+	python3 asahi/build_graph.py
+
+asahi/runtime.o: ds4_asahi.c ds4_asahi.h ds4_iq2_tables_cuda.inc asahi/kernels.h asahi/graph_kernels.h
+	$(CC) $(ASAHI_CFLAGS) -c -o $@ $<
+
+asahi/engine.o: ds4.c ds4.h ds4_asahi.h ds4_asahi_graph.inc ds4_asahi_preload.inc ds4_streaming_hotlist.inc ds4_ssd.h ds4_distributed.h ds4_gpu.h ds4_gpu_tp.h ds4_linux_memory.h ds4_qwen4_unicode.inc
+	$(CC) $(ASAHI_CFLAGS) -Wno-unused-function -c -o $@ $<
+
+asahi/cli.o: ds4_cli.c ds4.h ds4_gpu_args.h
+	$(CC) $(ASAHI_CFLAGS) -c -o $@ $<
+
+asahi/bench.o: ds4_bench.c ds4.h
+	$(CC) $(ASAHI_CFLAGS) -c -o $@ $<
+
+ds4-asahi: asahi/cli.o ds4_help.o ds4_prompt_prefix.o linenoise.o ds4_gpu_args_cpu.o $(ASAHI_CORE)
+	$(CC) -o $@ $^ $(ASAHI_LIBS)
+
+ds4-bench-asahi: asahi/bench.o ds4_help.o ds4_gpu_args_cpu.o $(ASAHI_CORE)
+	$(CC) -o $@ $^ $(ASAHI_LIBS)
+
+asahi/test-runtime: tests/test_asahi_runtime.c asahi/runtime.o ds4_asahi.h
+	$(CC) $(ASAHI_CFLAGS) -I. -o $@ tests/test_asahi_runtime.c asahi/runtime.o $(ASAHI_LIBS)
+
+test-asahi-runtime: asahi/test-runtime
+	./asahi/test-runtime
+
+asahi/test-inference: tests/test_asahi_inference.c $(ASAHI_CORE) ds4.h
+	$(CC) $(ASAHI_CFLAGS) -I. -o $@ tests/test_asahi_inference.c $(ASAHI_CORE) $(ASAHI_LIBS)
+
+.PHONY: test-asahi-inference
+test-asahi-inference: asahi/test-inference
+	./asahi/test-inference "$(DS4_TEST_MODEL)"
+
+.PHONY: clean-asahi
+clean: clean-asahi
+clean-asahi:
+	rm -f ds4-asahi ds4-bench-asahi asahi/*.o asahi/kernels.h asahi/test-runtime asahi/test-inference asahi/test-graph asahi/bench-compressor asahi/test-matrix asahi/test-session asahi/test-regression asahi/test-preload asahi/test-metal-math asahi/test-cache asahi/test-flash asahi/test-parity asahi/test-prefill asahi/graph_kernels.h
+
+asahi/test-graph: tests/test_asahi_graph.c asahi/runtime.o ds4_asahi.h
+	$(CC) $(ASAHI_CFLAGS) -I. -o $@ tests/test_asahi_graph.c asahi/runtime.o $(ASAHI_LIBS)
+
+.PHONY: test-asahi-graph
+test-asahi-graph: asahi/test-graph
+	./asahi/test-graph
+
+asahi/test-matrix: tests/test_asahi_matrix.c asahi/runtime.o ds4_asahi.h
+	$(CC) $(ASAHI_CFLAGS) -I. -o $@ tests/test_asahi_matrix.c asahi/runtime.o $(ASAHI_LIBS)
+
+.PHONY: test-asahi-matrix
+test-asahi-matrix: asahi/test-matrix
+	./asahi/test-matrix
+
+asahi/test-session: tests/test_asahi_session.c $(ASAHI_CORE) ds4.h
+	$(CC) $(ASAHI_CFLAGS) -I. -o $@ tests/test_asahi_session.c $(ASAHI_CORE) $(ASAHI_LIBS)
+
+.PHONY: test-asahi-session
+test-asahi-session: asahi/test-session
+	./asahi/test-session "$(DS4_TEST_MODEL)"
+
+asahi/test-regression: tests/test_asahi_regression.c $(ASAHI_CORE) ds4.h
+	$(CC) $(ASAHI_CFLAGS) -I. -o $@ tests/test_asahi_regression.c $(ASAHI_CORE) $(ASAHI_LIBS)
+
+.PHONY: test-asahi-regression
+test-asahi-regression: asahi/test-regression
+	./asahi/test-regression "$(DS4_TEST_MODEL)"
+
+asahi/test-preload: tests/test_asahi_preload.c ds4.c ds4_asahi_graph.inc ds4_asahi_preload.inc ds4_streaming_hotlist.inc $(filter-out asahi/engine.o,$(ASAHI_CORE))
+	$(CC) $(ASAHI_CFLAGS) -Wno-unused-function -I. -o $@ tests/test_asahi_preload.c $(filter-out asahi/engine.o,$(ASAHI_CORE)) $(ASAHI_LIBS)
+
+.PHONY: test-asahi-preload
+test-asahi-preload: asahi/test-preload
+	./asahi/test-preload
+
+asahi/test-metal-math: tests/test_asahi_metal_math.c ds4_iq2_tables_cuda.inc asahi/runtime.o ds4_asahi.h
+	$(CC) $(ASAHI_CFLAGS) -fno-fast-math -I. -o $@ tests/test_asahi_metal_math.c asahi/runtime.o $(ASAHI_LIBS)
+
+.PHONY: test-asahi-metal-math
+test-asahi-metal-math: asahi/test-metal-math
+	./asahi/test-metal-math
+
+asahi/test-cache: tests/test_asahi_cache.c asahi/runtime.o ds4_asahi.h
+	$(CC) $(ASAHI_CFLAGS) -I. -o $@ tests/test_asahi_cache.c asahi/runtime.o $(ASAHI_LIBS)
+
+.PHONY: test-asahi-cache
+test-asahi-cache: asahi/test-cache
+	./asahi/test-cache
+
+asahi/test-flash: tests/test_asahi_flash.c asahi/runtime.o ds4_asahi.h
+	$(CC) $(ASAHI_CFLAGS) -I. -o $@ tests/test_asahi_flash.c asahi/runtime.o $(ASAHI_LIBS)
+
+.PHONY: test-asahi-flash
+test-asahi-flash: asahi/test-flash
+	./asahi/test-flash
+
+asahi/test-parity: tests/test_asahi_parity.c asahi/runtime.o ds4_asahi.h
+	$(CC) $(ASAHI_CFLAGS) -I. -o $@ tests/test_asahi_parity.c asahi/runtime.o $(ASAHI_LIBS)
+
+.PHONY: test-asahi-parity
+test-asahi-parity: asahi/test-parity
+	./asahi/test-parity
+
+asahi/test-mma: tests/test_asahi_mma.c ds4_asahi.h asahi/runtime.o
+	$(CC) $(ASAHI_CFLAGS) -fno-fast-math -I. -o $@ tests/test_asahi_mma.c asahi/runtime.o $(ASAHI_LIBS)
+
+.PHONY: test-asahi-mma
+test-asahi-mma: asahi/test-mma
+	python3 tests/test_asahi_assembler.py
+	./asahi/test-mma
+
+asahi/test-prefill: tests/test_asahi_prefill.c ds4.c ds4_asahi_graph.inc $(filter-out asahi/engine.o,$(ASAHI_CORE)) ds4.h
+	$(CC) $(ASAHI_CFLAGS) -Wno-unused-function -I. -o $@ tests/test_asahi_prefill.c $(filter-out asahi/engine.o,$(ASAHI_CORE)) $(ASAHI_LIBS)
+
+.PHONY: test-asahi-prefill
+test-asahi-prefill: asahi/test-prefill
+	./asahi/test-prefill "$(DS4_TEST_MODEL)"
+
+.PHONY: test-asahi-prefill-mma
+test-asahi-prefill-mma: asahi/test-prefill
+	DS4_TEST_MMA_PREFILL=1 ./asahi/test-prefill "$(DS4_TEST_MODEL)"
+
+asahi/bench-compressor: speed-bench/asahi_compressor_bench.c ds4_asahi.h asahi/runtime.o
+	$(CC) $(ASAHI_CFLAGS) -I. -o $@ $< asahi/runtime.o $(ASAHI_LIBS)

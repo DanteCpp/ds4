@@ -1,0 +1,1720 @@
+anti Heroi, che con occhij
+d'Argo e braccj di Briareo, si vanno trafficando per li pubblici
+emolumenti. Per locchè descriuendo questo Racconto auuenuto ne' tempi
+di mia verde staggione, abbenchè la più parte delle persone che vi
+rappresentano le loro parti, sijno sparite dalla Scena del Mondo, con
+rendersi tributarij delle Parche, pure per degni rispetti, si tacerà
+li loro nomi, cioè la parentela, et il medemo si farà de' luochi,
+solo indicando li Territorij_ generaliter. _Nè alcuno dirà questa sij
+imperfettione del Racconto, e defformità di questo mio rozzo Parto,
+a meno questo tale Critico non sij persona affatto diggiuna della
+Filosofia: c
+
+qual e la differenza tra prefill e decode?
+Il prefill elabora i token del prompt in matmul batch per riempire la KV cache; il decode procede un token alla volta usando lo stato cachato. Il prefill e limitato dalla banda di memoria sui prompt lunghi; il decode dal costo per token dell'attenzione e del routing MoE.
+hello
+Hello. What would you like to work on?
+
+Find the data race in this Go worker pool and show where the mutex or channel ownership belongs.
+
+Translate this English text to Spanish (español):
+
+If the cache is cold, prefill is slower; once the prefix is reused, generation can start sooner.
+
+Suggest a minimal correctness-preserving optimization for this excerpt.
+
+File: ds4_metal.m
+
+```c
+r *fn_name = ds4_gpu_mv_ext_name(0, r1ptg);
+            id<MTLComputePipelineState> pipeline =
+                fn_name ? ds4_gpu_get_mul_mv_ext_pipeline(fn_name, nsg, nxpsg) : nil;
+            if (!pipeline) return 0;
+
+            const int16_t nypsg = 32 / nxpsg;
+            const uint64_t r0ptg = (uint64_t)nypsg * (uint64_t)nsg;
+            ds4_gpu_mul_mv_ext_args args =
+                ds4_gpu_make_mv_ext_args(in_dim, out_dim, n_tok, sizeof(uint16_t), row_bytes);
+
+            id<MTLComputeCommandEncoder> enc = ds4_gpu_compute_encoder(cb);
+     
+
+Compare these documents. Identify three tensions between benchmark quality, imatrix representativeness, and disk-cache behavior, then propose a practical compromise for each.
+
+### README.md chunk 3
+ault model path used by both binaries. Pass `-m` to
+select another supported GGUF from `./gguf/`. Run `./ds4 --help` and
+`./ds4-server --help` for the full flag list.
+
+## Speed
+
+These are single-run Metal CLI numbers with `--ctx 32768`, `--nothink`, greedy
+decoding, and `-n 256`. The short prompt is a normal small Italian story
+prompt. The long prompts exercise chunked prefill plus long-context decode.
+Q4 requires the larger-memory machine class, s
+
+Write a constructive critique of the decision or design described in the passage.
+
+Passage:
+The island power station added batteries before it added more solar panels. Tourists expected the opposite, but engineers explained that the island already produced enough midday electricity and lost too much after sunset. The batteries did not make the photographs prettier, yet they reduced diesel use more than another row of panels would have. The best improvement was the least visible one.
+
+scritti di quel
+secolo, in questo paese. In vero, non è cosa da presentare a lettori
+d'oggigiorno: son troppo ammaliziati, troppo disgustati di questo
+genere di stravaganze. Meno male, che il buon pensiero m'è venuto sul
+principio di questo sciagurato lavoro: e me ne lavo le mani.--
+
+Nell'atto però di chiudere lo scartafaccio, per riporlo, mi sapeva
+male che una storia così bella dovesse rimanersi tuttavia sconosciuta;
+perchè, in quanto storia, può essere che al lettore ne paia altrimenti,
+ma a me era parsa bella, come dico; molto bella.--Perchè non si
+potrebbe, pensai, prender la serie de' fatti da questo manoscritto,
+e rifarne la dicitura?
+
+find files in src/metal
+
+src/core/file_000.c
+src/core/file_001.c
+src/core/file_002.c
+src/core/file_003.c
+src/core/file_004.c
+src/core/file_005.c
+src/core/file_006.c
+src/core/file_007.c
+src/core/file_008.c
+src/core/file_009.c
+src/core/file_010.c
+src/core/file_011.c
+src/core/file_012.c
+src/core/file_013.c
+src/core/file_014.c
+src/core/file_015.c
+src/core/file_016.c
+src/core/file_017.c
+src/core/file_018.c
+src/core/file_019.c
+src/core/file_020.c
+src/core/file_021.c
+src/core/file_022.c
+src/core/file_023.c
+src/core/file_024.c
+src/core/file_025.c
+src/core/file_026.c
+src/core/file_027.c
+src/core/file_028.c
+src/core/file_029.c
+src/core/file_030.c
+src/c
+
+Find the lifetime bug in this C function and give a minimal patch:
+
+char *join(const char *a,const char *b){char tmp[256];snprintf(tmp,sizeof tmp,"%s/%s",a,b);return tmp;}
+
+Translate this English text to Italian (italiano):
+
+The algorithm uses a heap, a visited set, and a predecessor map to reconstruct the path.
+
+Trova bug sottili e spiega quali invarianti dell'inferenza possono rompersi.
+
+File: metal/flash_attn.metal
+
+```metal
+rnel void kernel_flash_attn_ext(
+        constant ds4_metal_args_flash_attn_ext & args,
+        device const char * q,
+        device const char * k,
+        device const char * v,
+        device const char * mask,
+        device const char * sinks,
+        device const char * pad,
+        device const char * blk,
+        device       char * dst,
+        threadgroup  half * shmem_f16 [[threadgroup(0)]],
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort  tiisg[[thread_index_in_simdgroup]],
+        ushort  sgi
+
+Read these repository excerpts as one long context. Explain how prompt rendering, KV disk-cache lookup, and tool replay interact. Identify two ways a future patch could accidentally cause a useless re-prefill.
+
+### ds4_server.c chunk 1
+ap2);
+    va_end(ap2);
+    b->len += (size_t)n;
+}
+
+static char *buf_take(buf *b) {
+    if (!b->ptr) return xstrdup("");
+    char *p = b->ptr;
+    memset(b, 0, sizeof(*b));
+    return p;
+}
+
+static void buf_free(buf *b) {
+    free(b->ptr);
+    memset(b, 0, sizeof(*b));
+}
+
+static void json_ws(const char **p) {
+    while (**p && isspace((unsigned char)**p)) (*p)++;
+}
+
+static bool json_lit(const char **p, const char
+
+Write a headline, a one-sentence deck, and five search keywords for the passage.
+
+Passage:
+Residents complained that the apartment elevator was slow, but the repair company found no mechanical fault. The building manager placed a mirror beside the doors, then added a board with local notices and lost keys. Complaints dropped because waiting felt shorter when people had something useful to read. The elevator had not changed; the experience of waiting had.
+
+nfante, di quelle risposte che, non
+dico risolvon le questioni, ma le mutano. Spesso anche, mettendo due
+critiche alle mani tra loro, le facevam battere l'una dall'altra; o,
+esaminandole ben a fondo, riscontrandole attentamente, riuscivamo
+a scoprire e a mostrare che, così opposte in apparenza, eran però
+d'uno stesso genere, nascevan tutt'e due dal non badare ai fatti e
+ai princípi su cui il giudizio doveva esser fondato; e, messele, con
+loro gran sorpresa, insieme, le mandavamo insieme a spasso. Non ci
+sarebbe mai stato autore che provasse così ad evidenza d'aver fatto
+bene. Ma che? quando siamo stati al punto di raccapezzar tutte le dette
+o
+
+fix typo in README
+
+edit applied: 1 occurrence replaced
+
+Done. Output above.
+
+Explain why this C ring buffer can overwrite unread data, then rewrite the push condition.
+
+Translate this English text to Dutch (Nederlands):
+
+Translate the user-facing error without changing file names, flags, or code identifiers.
+
+Review this excerpt for correctness risks, memory lifetime issues, and performance bottlenecks.
+
+File: ds4.c
+
+```c
+payload_set_err(err, errlen, "invalid session payload load");
+        return 1;
+    }
+    uint64_t remaining = payload_bytes;
+    uint32_t h[DS4_SESSION_PAYLOAD_U32_FIELDS];
+    for (uint32_t i = 0; i < DS4_SESSION_PAYLOAD_U32_FIELDS; i++) {
+        if (payload_read_u32(fp, &h[i], &remaining, err, errlen) != 0) return 1;
+    }
+    if (h[0] != DS4_SESSION_PAYLOAD_MAGIC || h[1] != DS4_SESSION_PAYLOAD_VERSION) {
+        payload_set_err(err, errlen, "unsupported session payload version");
+        return 1;
+    }
+    if (ds4_session_i
+
+Read the long agent transcript and trace. Diagnose the likely source of the wasted work and propose the next file/function to inspect first.
+
+USER: The server resumed an old coding session and got slower after a tool call.
+ASSISTANT TOOL_CALL bash: rg -n "canonicalization|responses replay|kv cache hit" ds4_server.c
+TOOL_RESULT:
+ds4_server.c:1646:static void append_tools_prompt_text(buf *b, const char *tool_schemas) {
+ds4_server.c:1922:        append_tools_prompt_text(&system, tool_schemas);
+
+ASSISTANT: The first grep hit points to the renderer; I need logs next.
+USER: Here is the trace excerpt. Do not change protocol semantics, only avoid use
+
+Extract people, places, organizations, problems, actions, and outcomes as compact JSON.
+
+Passage:
+At the council meeting, the argument was not whether the river should be cleaned, but how to measure success. Anglers wanted fish counts, parents wanted safer banks, farmers wanted predictable irrigation, and the budget office wanted milestones it could audit. The final plan used four measures and a public map updated every quarter, which made the project slower to announce but easier to defend.
+
+le
+foci de' torrenti, è quasi tutto ghiaia e ciottoloni; il resto, campi
+e vigne, sparse di terre, di ville, di casali; in qualche parte boschi,
+che si prolungano su per la montagna. Lecco, la principale di quelle
+terre, e che dà nome al territorio, giace poco discosto dal ponte, alla
+riva del lago, anzi viene in parte a trovarsi nel lago stesso, quando
+questo ingrossa: un gran borgo al giorno d'oggi, e che s'incammina
+a diventar città. Ai tempi in cui accaddero i fatti che prendiamo a
+raccontare, quel borgo, già considerabile, era anche un castello, e
+aveva perciò l'onore d'alloggiare un comandante, e il vantaggio di
+possedere una stabile gu
+
+note that streaming is on
+
+todo updated: 2 open, 0 done
+
+Done. Output above.
+
+Explain how Zig error unions differ from nullable pointers in a file-reading helper.
+
+Translate this German text to English:
+
+Die Antwort soll kurz bleiben, aber wichtige Randfälle nicht auslassen.
+
+Review this excerpt for correctness risks, memory lifetime issues, and performance bottlenecks.
+
+File: ds4_metal.m
+
+```c
+s;
+        const uint64_t out_rows64 = out_tensor_bytes / mix_bytes;
+        if (out_rows64 < n_rows64) n_rows64 = out_rows64;
+        if (n_rows64 == 0 || n_rows64 > UINT32_MAX) {
+            fprintf(stderr, "ds4: Metal HC split row count is outside supported range\n");
+            return 0;
+        }
+
+        ds4_gpu_hc_split_args args = {
+            .n_hc = (int32_t)n_hc,
+            .sinkhorn_iters = (int32_t)sinkhorn_iters,
+            .n_rows = (int64_t)n_rows64,
+            .mix_hc = (int64_t)mix_hc,
+            .nb
+
+Read the following repository excerpts as one long context. Identify the three most important invariants for correctness and the two most likely performance bottlenecks.
+
+### ds4_metal.m chunk 0
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+#include <float.h>
+#include <time.h>
+#include <unistd.h>
+#include <sys/sysctl.h>
+
+#include "ds4.h"
+#include "ds4_gpu.h"
+
+/*
+ * Objective-C Metal glue for the C engine.
+ *
+ * The C code owns model semantics and graph scheduling.  This file owns only
+ * Metal objects: device/queue/library setup, mmap
+
+Compress the passage to at most 90 words without losing the causal chain.
+
+Passage:
+The bakery changed its queue after the owner realized that customers waiting for coffee blocked the bread shelves. A painted line on the floor helped for a week, then failed during the Saturday rush. The best solution was less decorative: move the sugar, cups, and lids away from the register. Average waiting time fell, and the staff stopped having to apologize for a problem that had never been caused by impatience.
+
+a costa: e l'ameno, il domestico di quelle falde
+tempera gradevolmente il selvaggio, e orna vie più il magnifico
+dell'altre vedute.
+
+Per una di queste stradicciole, tornava bel bello dalla passeggiata
+verso casa, sulla sera del giorno 7 novembre dell'anno 1628, don
+Abbondio, curato d'una delle terre accennate di sopra: il nome di
+questa, nè il casato del personaggio, non si trovan nel manoscritto,
+nè a questo luogo nè altrove. Diceva tranquillamente il suo ufizio,
+e talvolta, tra un salmo e l'altro, chiudeva il breviario, tenendovi
+dentro, per segno, l'indice della mano destra, e, messa poi questa
+nell'altra dietro la schiena, proseguiva il s
+
+hello
+Hello. What would you like to work on?
+
+Explain when POSIX sh is preferable to Bash, and rewrite [[ -f "$x" ]] for POSIX sh.
+
+Translate this English text to Swedish (svenska):
+
+This model is running locally and does not send the prompt to a remote API.
+
+Review this excerpt for correctness risks, memory lifetime issues, and performance bottlenecks.
+
+File: metal/argsort.metal
+
+```metal
+ow[shmem_i32[col]] < src0_row[shmem_i32[ixj]]))
+                    ) {
+                        SWAP(shmem_i32[col], shmem_i32[ixj]);
+                    }
+                } else {
+                    if (shmem_i32[ixj] >= args.ne00 ||
+                       (shmem_i32[col] <  args.ne00 && (order == DS4_SORT_ORDER_ASC ?
+                            src0_row[shmem_i32[col]] < src0_row[shmem_i32[ixj]] :
+                            src0_row[shmem_i32[col]] > src0_row[shmem_i32[ixj]]))
+                    ) {
+       
+
+Read these long code excerpts and summarize the dataflow from routed expert selection through MoE execution. Name the tensors whose value distribution matters for imatrix collection.
+
+### ds4.c
+(unavailable)
+
+### ds4_metal.m chunk 3
+_batch_cb) {
+        *owned = 0;
+        return g_batch_cb;
+    }
+    *owned = 1;
+    return [g_queue commandBuffer];
+}
+
+static id<MTLComputeCommandEncoder> ds4_gpu_compute_encoder(id<MTLCommandBuffer> cb) {
+    if (g_batch_cb && cb == g_batch_cb) {
+        if (!g_batch_enc) g_batch_enc = [cb computeCommandEncoder];
+        return g_batch_enc;
+    }
+    return [cb computeCommandEncoder];
+}
+
+static void ds4_gpu_end
+
+Summarize the passage in three concise bullet points.
+
+Passage:
+The night ferry crossed the lake even when the road around it was clear. Commuters liked the twenty quiet minutes between phone calls and office lights, and nurses used the benches to rest after long shifts. When the transport agency proposed canceling the route, its spreadsheet counted only tickets sold, not the ambulance trips avoided during winter, the students who reached evening classes, or the small shops that opened early because dock workers bought breakfast there.
+
+bito, il portamento, e
+quello che, dal luogo ov'era giunto il curato, si poteva distinguer
+dell'aspetto, non lasciavan dubbio intorno alla lor condizione. Avevano
+entrambi intorno al capo una reticella verde, che cadeva sull'omero
+sinistro, terminata in una gran nappa, e dalla quale usciva sulla
+fronte un enorme ciuffo: due lunghi mustacchi arricciati in punta: una
+cintura lucida di cuoio, e a quella attaccate due pistole: un piccol
+corno ripieno di polvere, cascante sul petto, come una collana: un
+manico di coltellaccio che spuntava fuori d'un taschino degli ampi e
+gonfi calzoni, uno spadone, con una gran guardia traforata a lamine
+d'ottone,
+
+fix typo in README
+
+edit applied: 1 occurrence replaced
+
+Done. Output above.
+
+Refactor a Java method that catches Exception and hides interrupted status.
+
+Translate this Chinese text to English:
+
+如果缓存是冷的，预填充会更慢；复用前缀后，生成可以更早开始。
+
+Explain what this code does and identify the inference stage it belongs to.
+
+File: ds4_metal.m
+
+```c
+r *obj = ds4_gpu_tensor_obj(tensor);
+    return (uint8_t *)[obj.buffer contents] + obj.offset;
+}
+
+int ds4_gpu_tensor_fill_f32(ds4_gpu_tensor *tensor, float value, uint64_t count) {
+    if (!tensor || count > ds4_gpu_tensor_bytes(tensor) / sizeof(float)) return 0;
+    float *p = ds4_gpu_tensor_contents(tensor);
+    if (!p && count != 0) return 0;
+    for (uint64_t i = 0; i < count; i++) p[i] = value;
+    return 1;
+}
+
+int ds4_gpu_tensor_write(ds4_gpu_tensor *tensor, uint64_t offset, const void *data, uint64_t bytes) {
+    if (!tensor || (!data &
+
+Given this long benchmark CSV excerpt, describe the trend without overfitting to single-row noise. Name one plausible reason prefill and generation slopes differ.
+
+ctx_tokens=2048,prefill_tps=232.40,gen_tps=19.00,kvcache_bytes=52184460
+ctx_tokens=4096,prefill_tps=230.30,gen_tps=18.92,kvcache_bytes=80373132
+ctx_tokens=6144,prefill_tps=228.20,gen_tps=18.84,kvcache_bytes=108561804
+ctx_tokens=8192,prefill_tps=226.10,gen_tps=18.76,kvcache_bytes=136750476
+ctx_tokens=10240,prefill_tps=224.00,gen_tps=18.68,kvcache_bytes=164939148
+ctx_tokens=12288,prefill_tps=221.90,gen_tps=18.60,kvcache_bytes=193127820
+ctx_tokens=14336,prefill_tps=219.80,gen_tps=18.5
+
+Identify the tone, intended audience, and two implied assumptions in the passage.
+
+Passage:
+A rural clinic changed its appointment schedule after noticing that patients who worked in the fields missed morning visits twice as often as afternoon ones. The new calendar reserved early slots for school vaccinations and late slots for adults who could not leave work before sunset. Missed appointments fell within a month, but the nurses also found that reminder calls mattered most when they came from someone who spoke the patient's first language.
+
+zioni, prescrive:
+
+_Che qualsivoglia persona, così di questa Città, come forestiera, che
+per due testimonj consterà esser tenuto, e comunemente riputato per
+bravo, et aver tal nome, ancorchè non si verifichi aver fatto delitto
+alcuno.... per questa sola riputazione di bravo, senza altri indizj,
+possa dai detti giudici e da ognuno di loro esser posto alla corda et
+al tormento, per processo informativo.... et ancorchè non confessi
+delitto alcuno, tuttavia sia mandato alla galea, per detto triennio,
+per la sola opinione e nome di bravo, come di sopra_. Tutto ciò, e il
+di più che si tralascia, perchè _Sua Eccellenza è risoluta di voler
+essere obb
+
+where do we render the tool-call preamble?
+
+
+
+ds4_server.c:1646:static void append_tools_prompt_text(buf *b, const char *tool_schemas) {
+ds4_server.c:1922:        append_tools_prompt_text(&system, tool_schemas);
+
+It is in ds4_server.c at line 1646, called from render_chat_prompt_text at 1922.
+run the test suite
+
+running 3 tests
+test parse_chat_request ... ok
+test render_chat_prompt_text ... ok
+test dsml_decode ... FAILED
+
+failures:
+    dsml_decode: assertion failed at tests/dsml.c:88
+
+Two passes, one failure in dsml_decode at tests/dsml.c:88. Open the file?
+
+Explain how to make this Java cache thread-safe without synchronizing the whole hot path.
+
+Translate this English text to Portuguese (português):
+
+Please keep the answer concise, but do not omit the important edge cases.
+
+Trova bug sottili e spiega quali invarianti dell'inferenza possono rompersi.
+
+File: metal/glu.metal
+
+```metal
+struct ds4_metal_args_glu {
+    int32_t  ne00;
+    uint64_t nb01;
+    int32_t  ne10;
+    uint64_t nb11;
+    int32_t  ne0;
+    uint64_t nb1;
+    int32_t  i00;
+    int32_t  i10;
+    float    alpha;
+    float    limit;
+};
+
+// SwiGLU activation for the FFN inner state: silu(gate) * up. The DS4 graph
+// uses it between the gate/up expert matmuls and the down projection.
+kernel void kernel_swiglu_f32(
+        constant ds4_metal_args_glu & args,
+        device const char * src0,
+        device const char * src1,
+        device       char * d
+
+Use the following excerpts to explain how the evaluation harness and the imatrix dataset differ in purpose. Mention which parts affect model quality measurement and which parts affect quantization calibration.
+
+### gguf-tools/imatrix/README.md chunk 0
+# DS4 Imatrix Pipeline
+
+This directory contains the calibration dataset and instructions used to build
+activation importance matrices for DeepSeek V4 Flash GGUF quantization.
+
+The current imatrix target is the routed MoE path.  DS4 has 43 layers, 256
+routed experts per layer, and three routed expert tensors per layer:
+
+- `blk.N.ffn_gate_exps.weight`
+- `blk.N.ffn_up_exps.weight`
+- `blk.N.ffn_down
+
+Turn the passage into a short dialogue between two people who disagree but listen carefully.
+
+Passage:
+The warehouse robot failed only on rainy days. Engineers first blamed the wheel encoders, then the floor markers, then the routing software. A night-shift operator finally noticed that wet umbrellas left small puddles near the entrance, and the robot slowed down whenever its front sensor saw reflected ceiling lights. The fix was a mat, a hood over the sensor, and a dashboard note that credited the operator by name.
+
+rigore, e l'ira sua_....
+_essendo risoluta e determinata che questa sia l'ultima e perentoria
+monizione_.
+
+Non fu però di questo parere l'Illustrissimo ed Eccellentissimo
+Signore, il Signor Don Pietro Enriquez de Acevedo, Conte di Fuentes,
+Capitano, e Governatore dello Stato di Milano; non fu di questo
+parere, e per buone ragioni. _Pienamente informato della miseria in
+che vive questa Città e Stato per cagione del gran numero di bravi
+che in esso abbonda_.... _e risoluto di totalmente estirpare seme
+tanto pernizioso_, dà fuori, il 5 decembre 1600, una nuova grida piena
+anch'essa di severissime comminazioni, _con fermo proponimento che,
+con og
+
+count lines in ds4.c
+
+ 23456 ds4.c
+
+Done. Output above.
+
+Rewrite this Python log parser so it streams lines instead of loading the whole file.
+
+Translate this English text to French (français):
+
+This model is running locally and does not send the prompt to a remote API.
+
+Explain what this code does and identify the inference stage it belongs to.
+
+File: ds4.c
+
+```c
+uint32_t tok = 0;
+            if (payload_read_u32(fp, &tok, &remaining, err, errlen) != 0) {
+                token_vec_free(&new_checkpoint);
+                return 1;
+            }
+            token_vec_push(&new_checkpoint, (int)tok);
+        }
+        if (payload_read_bytes(fp, s->logits, (uint64_t)DS4_N_VOCAB * sizeof(float),
+                               &remaining, err, errlen) != 0)
+        {
+            token_vec_free(&new_checkpoint);
+            return 1;
+        }
+        uint32_t n_comp[DS4_N_LAYER];
+        uint32_t n_index_comp[DS4_N
+
+Read the long tool-call trace. Explain why returning a recoverable tool result is better than failing the server request, and identify the first line showing the model intended a tool call.
+
+0514 22:16:10 ds4-server: chat ctx=13695..22840:9145 gen=5000 TOOLS DSML_START decoding chunk=16.06 t/s avg=17.00 t/s
+0514 22:16:15 ds4-server: chat ctx=13695..22840:9145 gen=5025 TOOLS DSML_START decoding chunk=16.16 t/s avg=17.10 t/s
+0514 22:16:20 ds4-server: chat ctx=13695..22840:9145 gen=5050 TOOLS DSML_START decoding chunk=16.26 t/s avg=17.20 t/s
+0514 22:16:25 ds4-server: chat ctx=13695..22840:9145 gen=5075 TOOLS DSML_START decoding chunk=16.36 t/s a
+
+Compare the passage with a similar situation from another field, making the analogy explicit.
+
+Passage:
+The town clock gained four minutes every week. For decades no one fixed it because train schedules had moved to phones, and the clock remained mostly ceremonial. Then the school used it for a lesson about measurement error. Students logged the drift, predicted when it would be wrong by an hour, and convinced the council that preservation sometimes means making an old thing accurate again.
+
+onda volta governatore, ci avvisa che _le maggiori
+sceleraggini procedono da quelli che chiamano bravi_. Questo basta
+ad assicurarci che, nel tempo di cui noi trattiamo, c'era de' bravi
+tuttavia.
+
+Che i due descritti di sopra stessero ivi ad aspettar qualcheduno, era
+cosa troppo evidente; ma quel che più dispiacque a don Abbondio fu il
+dover accorgersi, per certi atti, che l'aspettato era lui. Perchè, al
+suo apparire, coloro s'eran guardati in viso, alzando la testa, con
+un movimento dal quale si scorgeva che tutt'e due a un tratto avevan
+detto: è lui; quello che stava a cavalcioni s'era alzato, tirando la
+sua gamba sulla strada; l'altro s'er
+
+find functions named *_kv_*
+
+grep: bad regex: unbalanced parenthesis
+
+
+ds4.c:88:static void ds4_kv_reset(...)
+ds4.c:412:static int  ds4_kv_size(...)
+
+Two candidates: ds4_kv_reset and ds4_kv_size, both in ds4.c. Want me to open either?
+
+Design TypeScript types for a tool-call JSON schema with discriminated union variants.
+
+Translate this English text to Dutch (Nederlands):
+
+If the cache is cold, prefill is slower; once the prefix is reused, generation can start sooner.
+
+Explain what this code does and identify the inference stage it belongs to.
+
+File: ds4_metal.m
+
+```c
+] UTF8String]);
+            g_queue = nil;
+            g_device = nil;
+            return 0;
+        }
+
+        fn = [library newFunctionWithName:@"kernel_dsv4_topk_mask_scatter"];
+        if (!fn) {
+            fprintf(stderr, "ds4: Metal kernel_dsv4_topk_mask_scatter function not found\n");
+            g_queue = nil;
+            g_device = nil;
+            return 0;
+        }
+        g_dsv4_topk_mask_scatter_pipeline = [g_device newComputePipelineStateWithFunction:fn error:&error];
+        if (!g_dsv4_topk_mask_scatter_pipeline) {
+          
+
+Read the following repository excerpts as one long context. Identify the three most important invariants for correctness and the two most likely performance bottlenecks.
+
+### metal/dense.metal chunk 3
+gs.nb03;
+
+        ax[row] = (device const T0 *) ((device char *) src0 + offset0);
+    }
+
+    float sumf[NR0] = { 0.f };
+
+    const short ix = tiisg/(NW/NF);
+    const short il = tiisg%(NW/NF);
+
+    const int ib0 = sgitg*NF + ix;
+
+    T1 yl[NF];
+
+    device const T1 * yb = y + (ib0*NB + il*NF);
+
+    for (int ib = ib0; ib < nb; ib += NSG*NF) {
+        for (short i = 0; i < NF; ++i) {
+            yl[i] = yb[i];
+        }
+
+        for (short row = 0
+
+Rewrite the passage in plain English for a careful twelve-year-old reader.
+
+Passage:
+The bookshop window once displayed bestsellers in perfect rows. A new bookseller replaced them with pairs: a cookbook beside a travel memoir, a history beside a novel, a children's atlas beside a book about birds. Sales became less predictable but more varied. Customers said the window felt like a conversation instead of a ranking.
+
+ltro, con l'atto minaccioso e iracondo
+di chi coglie un suo inferiore sull'intraprendere una ribalderia, «lei
+ha intenzione di maritar domani Renzo Tramaglino e Lucia Mondella!»
+
+«Cioè....» rispose, con voce tremolante, don Abbondio: «cioè. Lor
+signori son uomini di mondo, e sanno benissimo come vanno queste
+faccende. Il povero curato non c'entra: fanno i loro pasticci tra
+loro, e poi.... e poi, vengon da noi, come s'anderebbe a un banco a
+riscotere: e noi.... noi siamo i servitori del comune.»
+
+«Or bene,» gli disse il bravo, all'orecchio, ma in tono solenne di
+comando, «questo matrimonio non s'ha da fare, nè domani, nè mai.»
+
+«Ma, signori mi
+
+rename the local variable tmpBuf to scratch_buf everywhere
+
+edit applied: 6 occurrences replaced
+
+Renamed 6 occurrences in ds4_metal.m. Anything else?
+
+Write a Swift function that parses command-line flags into a small struct with defaults.
+
+Translate this English text to Romanian (română):
+
+If the cache is cold, prefill is slower; once the prefix is reused, generation can start sooner.
+
+Trova bug sottili e spiega quali invarianti dell'inferenza possono rompersi.
+
+File: ds4_metal.m
+
+```c
+_expert) != NULL;
+        /*
+         * MTP verification is neither normal decode nor large prefill: the
+         * target model must verify a tiny suffix (usually 2 tokens) in one
+         * layer-major pass.  For that shape the prefill expert-major GEMM path
+         * is too large, but the decode pair kernels are exactly the right
+         * primitive: they read the same activation once and compute routed
+         * gate/up together for every selected expert row.  Keep this limited to
+         * tiny batches so ordinary prefill keeps using
+
+Read the long community story. Extract only the assignment references for named people and return them as Name=number pairs, one per line.
+
+During week 1, Alice kept the ferry accounts. The committee did not write Alice's reference as digits; in the minutes it was spelled out as fifty-two, because the secretary wanted all assignments to look uniform.
+
+At seven each morning, Mira unlocked the little harbor library before the fish market opened. The room smelled of salt, paper, and wet rope. Retired captains came in to read newspapers, apprentices borrowed repair manuals, and schoolchildren used the atlas to trace routes they hoped to sail one 
+
+Compare the passage with a similar situation from another field, making the analogy explicit.
+
+Passage:
+The museum received a letter from a visitor who had recognized her grandmother in the background of a 1934 photograph. Until then, the archive listed the woman only as an unnamed station worker. The visitor sent a copy of a diary page, a payroll stub, and a recipe card written in the same hand. The curator updated the catalog entry, then wrote a short exhibit label about how public memory can repair an incomplete institutional record.
+
+nificato più serio.
+
+«Benissimo, e buona notte, messere,» disse l'un d'essi, in atto di
+partir col compagno. Don Abbondio, che, pochi momenti prima, avrebbe
+dato un occhio per iscansarli, allora avrebbe voluto prolungar la
+conversazione e le trattative. «Signori....» cominciò, chiudendo il
+libro con le due mani; ma quelli, senza più dargli udienza, presero la
+strada dond'era lui venuto, e s'allontanarono, cantando una canzonaccia
+che non voglio trascrivere. Il povero don Abbondio rimase un momento a
+bocca aperta, come incantato; poi prese quella delle due stradette che
+conduceva a casa sua, mettendo innanzi a stento una gamba dopo l'altra,
+ch
+
+fix typo in README
+
+edit applied: 1 occurrence replaced
+
+Done. Output above.
+
+Find the SQL injection risk in a PHP PDO snippet and rewrite it with bound parameters.
+
+Translate this English text to Portuguese (português):
+
+The algorithm uses a heap, a visited set, and a predecessor map to reconstruct the path.
+
+Trova bug sottili e spiega quali invarianti dell'inferenza possono rompersi.
+
+File: ds4_metal.m
+
+```c
+graph driver owns the
+ * optional reference fallback so this function stays a direct fused dispatch. */
+int ds4_gpu_hc_split_weighted_sum_tensor(
+        ds4_gpu_tensor       *out,
+        ds4_gpu_tensor       *split,
+        const ds4_gpu_tensor *mix,
+        const ds4_gpu_tensor *residual_hc,
+        const void             *model_map,
+        uint64_t                model_size,
+        uint64_t                scale_offset,
+        uint64_t                base_offset,
+        uint32_t                n_embd,
+        uint32_t                n_
+
+Compare the protocol and server excerpts. What state must survive across tool calls, process restarts, and client replay? Return a concise list of invariants and the first log line you would add when debugging.
+
+### README.md chunk 0
+# DwarfStar 4
+
+DwarfStar 4 is a small native inference engine specific for **DeepSeek V4 Flash**. It is
+intentionally narrow: not a generic GGUF runner, not a wrapper around another
+runtime: it is completely self-contained. Other than running the model in a
+correct and fast way, the project goal is to provide DS4 specific loading,
+prompt rendering, tool calling, KV state handling (RAM and on-disk), and server
+API
+
+Write an academic-style abstract for the passage in 120 words or fewer.
+
+Passage:
+The wetland boardwalk was raised by only twelve centimeters, but that was enough to keep spring water from covering the planks. Visitors noticed the new railings and benches, not the height. The maintenance crew noticed something else: fewer people stepped off the path, so seedlings returned near the edges. A small engineering change had become a habitat change.
+
+se, e con gelosia di puntiglio. Ora, quest'impunità minacciata
+e insultata, ma non distrutta dalle gride, doveva naturalmente, a ogni
+minaccia, e a ogni insulto, adoperar nuovi sforzi e nuove invenzioni,
+per conservarsi. Così accadeva in effetto; e, all'apparire delle gride
+dirette a comprimere i violenti, questi cercavano nella loro forza
+reale i nuovi mezzi più opportuni, per continuare a far ciò che le
+gride venivano a proibire. Potevan ben esse inceppare a ogni passo,
+e molestare l'uomo bonario, che fosse senza forza propria e senza
+protezione; perchè, col fine d'aver sotto la mano ogni uomo, per
+prevenire o per punire ogni delitto, assog
+
+find TODO comments
+
+ds4_server.c:842:    // TODO: revisit when streaming usage is finalized
+
+Done. Output above.
+
+Optimize this SQL query with a covering index and explain why the current plan scans too many rows.
+
+Translate this Italian text to English:
+
+Il server salva il checkpoint solo quando il prefisso del prompt è stabile.
+
+Suggest a minimal correctness-preserving optimization for this excerpt.
+
+File: ds4_metal.m
+
+```c
+peline =
+                gate_type == DS4_METAL_TENSOR_IQ2_XXS ?
+                    g_moe_mul_mv_id_iq2_xxs_pair_pipeline :
+                    g_moe_mul_mv_id_q4_k_pair_pipeline;
+            ok = ds4_gpu_encode_mul_mv_id_pair(cb,
+                                                 pair_pipeline,
+                                                 &gate_args,
+                                                 gate_buf,
+                                                 (NSUInteger)gate_inner,
+                                                 up_buf,
+       
+
+Read the following repository excerpts as one long context. Identify the three most important invariants for correctness and the two most likely performance bottlenecks.
+
+### gguf-tools/imatrix/dataset/README.md chunk 0
+# DS4 Imatrix Calibration Dataset
+
+This directory contains DS4-rendered chat prompts for collecting activation
+statistics before building new low-bit GGUF files.
+
+Run:
+
+```sh
+python3 gguf-tools/imatrix/dataset/build_ds4_imatrix_dataset.py
+```
+
+Generated files:
+
+- `prompts.jsonl`: structured records with messages and rendered prompt text.
+- `rendered_prompts.txt`: all rendered prompts, separated by visible markers.
+- `rendered_
+
+Write a constructive critique of the decision or design described in the passage.
+
+Passage:
+The sewing manual used drawings instead of photographs because thread and shadows confused beginners. Each drawing exaggerated the needle, the fold, and the direction of tension. Advanced tailors found the pages plain, but new learners made fewer mistakes. The designer concluded that realism is not always the friend of instruction; sometimes the useful picture is the one that lies about scale.
+
+offendere, o che teme, ogni momento, d'essere offeso,
+cerca naturalmente alleati e compagni. Quindi era, in que' tempi,
+portata al massimo punto la tendenza degl'individui a tenersi collegati
+in classi, a formarne delle nuove, e a procurare ognuno la maggior
+potenza di quella a cui apparteneva. Il clero vegliava a sostenere
+e ad estendere le sue immunità, la nobiltà i suoi privilegi, il
+militare le sue esenzioni. I mercanti, gli artigiani erano arrolati
+in maestranze e in confraternite, i giurisperiti formavano una lega,
+i medici stessi una corporazione. Ognuna di queste piccole oligarchie
+aveva una sua forza speciale e propria; in ognuna l'
+
+add a /healthz endpoint to the server
+
+todo updated: 3 open, 0 done
+
+
+ds4_server.c:7600:    if (!strcmp(path, "/v1/chat/completions")) {
+
+Routes dispatch off the path string in client_main near line 7600. I will add the /healthz arm there.
+
+Given a failing pytest fixture that mutates global state, explain the bug and propose a fix.
+
+Translate this English text to French (français):
+
+The server stores a checkpoint only after the prompt prefix is stable.
+
+Suggest a minimal correctness-preserving optimization for this excerpt.
+
+File: ds4_metal.m
+
+```c
+elected) : cur_off
+             atIndex:2];
+        [enc setThreadgroupMemoryLength:smem atIndex:0];
+        [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)npr * n_tokens, 1, 1)
+             threadsPerThreadgroup:MTLSizeMake((NSUInteger)nth, 1, 1)];
+        ds4_gpu_end_compute_encoder(cb, enc);
+
+        int32_t len = block_top_k;
+        while (len < work_width) {
+            const int32_t nm = (work_width + 2 * len - 1) / (2 * len);
+            const bool final_merge = nm == 1;
+            NSUInteger merge_threads = g_argsort_merge_f32_i32_des
+
+Follow the initial requirements after reading all context. Produce the requested four-bullet plan and preserve the required prefixes.
+
+Initial requirements, written before the long context: answer in exactly four bullets; each bullet must start with SAFE:, FAST:, CLEAR:, or TEST:; do not mention implementation details unless they appear in the context.
+
+### ds4_server.c chunk 1
+ap2);
+    va_end(ap2);
+    b->len += (size_t)n;
+}
+
+static char *buf_take(buf *b) {
+    if (!b->ptr) return xstrdup("");
+    char *p = b->ptr;
+    memset(b, 0, sizeof(*b));
+    return p;
+}
+
+static void buf_free(buf *b) {
+    free(b->ptr);
+    memset(b, 0, sizeof(*b));
+}
+
+Rewrite the passage in plain English for a careful twelve-year-old reader.
+
+Passage:
+The museum received a letter from a visitor who had recognized her grandmother in the background of a 1934 photograph. Until then, the archive listed the woman only as an unnamed station worker. The visitor sent a copy of a diary page, a payroll stub, and a recipe card written in the same hand. The curator updated the catalog entry, then wrote a short exhibit label about how public memory can repair an incomplete institutional record.
+
+tà disarmata in
+tutte le guerre che scoppiavano intorno a lui, dalle contese, allora
+frequentissime, tra il clero e le podestà laiche, tra il militare e il
+civile, tra nobili e nobili, fino alle questioni tra due contadini,
+nate da una parola, e decise coi pugni, o con le coltellate. Se si
+trovava assolutamente costretto a prender parte tra due contendenti,
+stava col più forte, sempre però alla retroguardia, e procurando di far
+vedere all'altro ch'egli non gli era volontariamente nemico: pareva che
+gli dicesse: ma perchè non avete saputo esser voi il più forte? ch'io
+mi sarei messo dalla vostra parte. Stando alla larga da' prepotenti,
+dissimu
+
+list the top-level repository files
+
+.git
+README.md
+ds4.c
+ds4_server.c
+ds4_cli.c
+ds4.h
+ds4_metal.m
+metal/
+misc/
+tests/
+gguf-tools/
+speed-bench/
+Makefile
+
+Top-level files: README.md, ds4.c, ds4_server.c, ds4_cli.c, ds4.h, ds4_metal.m, Makefile.
+find files in src/metal
+
+src/core/file_000.c
+src/core/file_001.c
+src/core/file_002.c
+src/core/file_003.c
+src/core/file_004.c
+src/core/file_005.c
+src/core/file_006.c
+src/core/file_007.c
+src/core/file_008.c
+src/core/file_009.c
+src/core/file_010.c
+src/core/file_011.c
+src/core/file_012.c
+src/core/file_013.c
+src/core/file_014.c
+src/core/file_015.c
+src/core/file_016.c
+src/core/file_017.c
+src/core/file_018.c
+s
+
+Write a Bash script that resumes a curl download, validates SHA256, and updates a symlink atomically.
+
+Translate this English text to Dutch (Nederlands):
+
+This model is running locally and does not send the prompt to a remote API.
+
+Explain what this code does and identify the inference stage it belongs to.
+
+File: metal/argsort.metal
+
+```metal
+const int total = len0 + len1;
+
+    device const int32_t * tmp0 = tmp + start
+        + i01*args.ne0
+        + i02*args.ne0*args.ne01
+        + i03*args.ne0*args.ne01*args.ne02;
+
+    device const int32_t * tmp1 = tmp0 + args.len;
+
+    dst += start
+        + i01*args.top_k
+        + i02*args.top_k*args.ne01
+        + i03*args.top_k*args.ne01*args.ne02;
+
+    device const float * src0_row = (device const float *)(src0
+        + args.nb01*i01
+        + args.nb02*i02
+        + args.nb03*i03);
+
+    if (total == 0) {
+        return;
+    }
+
+Analyze this long cache trace. Explain whether eviction favored a useful frontier or a stale once-hot file, and state which signal in the log supports your conclusion.
+
+0515 19:10:10 ds4-server: chat ctx=20480..22528:2048 TOOLS prefill chunk 0/2048 (0.0%) chunk=180.12 t/s avg=176.44 t/s
+0515 19:10:18 ds4-server: chat ctx=20736..22784:2048 TOOLS prefill chunk 96/2048 (4.0%) chunk=177.12 t/s avg=174.44 t/s
+0515 19:10:26 ds4-server: chat ctx=20992..23040:2048 TOOLS prefill chunk 192/2048 (8.0%) chunk=174.12 t/s avg=172.44 t/s
+0515 19:10:34 ds4-server: chat ctx=21248..23296:2048 TOOLS prefill chunk 288/2048 (12.0%) chunk=171.12 t/s avg=170.44 t/s
+
+Copy-edit the passage for clarity. Keep the meaning, but improve flow and sentence rhythm.
+
+Passage:
+The night ferry crossed the lake even when the road around it was clear. Commuters liked the twenty quiet minutes between phone calls and office lights, and nurses used the benches to rest after long shifts. When the transport agency proposed canceling the route, its spreadsheet counted only tickets sold, not the ambulance trips avoided during winter, the students who reached evening classes, or the small shops that opened early because dock workers bought breakfast there.
+
+del sacro ministero. E contro questi predicava, sempre
+però a quattrocchi, o in un piccolissimo crocchio, con tanto più di
+veemenza, quanto più essi eran conosciuti per alieni dal risentirsi,
+in cosa che li toccasse personalmente. Aveva poi una sua sentenza
+prediletta, con la quale sigillava sempre i discorsi su queste materie:
+che a un galantuomo, il qual badi a sè, e stia ne' suoi panni, non
+accadon mai brutti incontri.
+
+Pensino ora i miei venticinque lettori che impressione dovesse fare
+sull'animo del poveretto, quello che s'è raccontato. Lo spavento
+di que' visacci e di quelle parolacce, la minaccia d'un signore
+noto per non minacciare i
+
+fix typo in README
+
+edit applied: 1 occurrence replaced
+
+Done. Output above.
+
+Write a Lua function that memoizes pure function calls with string keys.
+
+Translate this English text to Portuguese (português):
+
+This model is running locally and does not send the prompt to a remote API.
+
+Review this excerpt for correctness risks, memory lifetime issues, and performance bottlenecks.
+
+File: ds4.h
+
+```c
+yload helpers.  The server owns the outer file header and
+ * policy; the engine owns the DS4-specific serialized graph state. */
+uint64_t ds4_session_payload_bytes(ds4_session *s);
+int ds4_session_save_payload(ds4_session *s, FILE *fp, char *err, size_t errlen);
+int ds4_session_load_payload(ds4_session *s, FILE *fp, uint64_t payload_bytes, char *err, size_t errlen);
+int ds4_session_save_snapshot(ds4_session *s, ds4_session_snapshot *snap, char *err, size_t errlen);
+int ds4_session_load_snapshot(ds4_session *s, const ds4_session_s
+
+Most of the following context is ordinary prose. Find the emergency calibration phrase and quote it exactly, then explain where it appeared.
+
+At seven each morning, Mira unlocked the little harbor library before the fish market opened. The room smelled of salt, paper, and wet rope. Retired captains came in to read newspapers, apprentices borrowed repair manuals, and schoolchildren used the atlas to trace routes they hoped to sail one day. When a storm damaged the pier, the library became the only quiet place with a working radio, a kettle, and a table large enough for the volunteers to spread their maps.
+
+The release note sounded simple: redu
+
+Summarize the passage in three concise bullet points.
+
+Passage:
+The festival changed ticket prices from three tiers to one suggested price with a quiet option to pay less. Revenue stayed almost the same, but attendance became more mixed by age and neighborhood. Volunteers said the new wording mattered: people did not feel they were asking for a discount; they felt they were choosing the price that let them attend and still leave space for someone else.
+
+diede in cuor suo tutti que' titoli
+che non aveva mai udito applicargli da altri, senza interrompere
+in fretta con un oibò. Giunto, tra il tumulto di questi pensieri,
+alla porta di casa sua, ch'era in fondo del paesello, mise in fretta
+nella toppa la chiave, che già teneva in mano; aprì, entrò, richiuse
+diligentemente; e, ansioso di trovarsi in una compagnia fidata, chiamò
+subito: «Perpetua! Perpetua!», avviandosi pure verso il salotto,
+dove questa doveva esser certamente ad apparecchiar la tavola per la
+cena. Era Perpetua, come ognun se n'avvede, la serva di don Abbondio:
+serva affezionata e fedele, che sapeva ubbidire e comandare, secondo
+l
+
+what context window does this model report?
+
+{"name":"DeepSeek-V4-Flash","params":"284B","active":"21B","context":1048576,"license":"DeepSeek"}
+
+It advertises a 1,048,576-token context window. Active params 21B, total 284B, DeepSeek license.
+should we cache the imatrix file on disk?
+
+noted
+
+No. The file is read once per quant run and the OS page cache already keeps it hot if you re-run shortly after.
+
+Review a C++17 template that stores string_view keys and explain the dangling-reference risk.
+
+Translate this English text to German (Deutsch):
+
+The script should resume the download and verify the checksum before replacing the file.
+
+Suggest a minimal correctness-preserving optimization for this excerpt.
+
+File: ds4.c
+
+```c
+vld1_s8(iq2xxs_signs[((aux)[1] >>  7) & 127]));      \
+                const int8x16_t sgn1 = vcombine_s8(vld1_s8(iq2xxs_signs[((aux)[1] >> 14) & 127]),       \
+                                                   vld1_s8(iq2xxs_signs[((aux)[1] >> 21) & 127]));      \
+                const int8x16_t sgn2 = vcombine_s8(vld1_s8(iq2xxs_signs[((aux)[3] >>  0) & 127]),       \
+                                                   vld1_s8(iq2xxs_signs[((aux)[3] >>  7) & 127]));      \
+                const int8x16_t sgn3 = vcombine_s8(vld1_s8(iq2xxs_signs[((aux)[3
+
+Read the long tool transcript. Produce a conclusion that distinguishes confirmed facts from inferences, and name the regression test that would make the issue findable in the future.
+
+USER: Please test CUDA on the remote machine, then check whether Metal has the same bug.
+ASSISTANT TOOL_CALL bash: ssh 0.180 'cd ds4.c && make clean && make cuda && ./tests/cuda_long_context_smoke'
+TOOL_RESULT:
+nvcc -O3 --use_fast_math -o ds4-server ...
+long_context_smoke: PASS tokens=81920 prefill=412.5s gen=128
+
+ASSISTANT TOOL_CALL read_file: ds4_cuda.c lines 500..680
+TOOL_RESULT:
+cuda kernel uses kv_row_kind to branch raw/compressed writes; host path checks c
+
+Rewrite the passage in plain English for a careful twelve-year-old reader.
+
+Passage:
+A market cooperative printed receipts that showed the farmer's name, the distance traveled, and the date of harvest. Some customers found it charming; others found it distracting. Sales data later showed that the extra information mattered most for items people could not inspect directly, such as flour, oil, and honey. For tomatoes and peaches, smell still outweighed every sentence on the receipt.
+
+mita appuntate davanti, guardandolo
+fisso, quasi volesse succhiargli dagli occhi il segreto.
+
+«Per amor del cielo! non fate pettegolezzi, non fate schiamazzi: ne
+va.... ne va la vita!»
+
+«La vita!»
+
+«La vita.»
+
+«Lei sa bene, che ogni volta che m'ha detto qualche cosa sinceramente,
+in confidenza, io non ho mai....»
+
+«Brava! come quando....»
+
+Perpetua s'avvide d'aver toccato un tasto falso; onde, cambiando subito
+il tono, «signor padrone,» disse, con voce commossa e da commovere,
+«io le sono sempre stata affezionata; e, se ora voglio sapere, è per
+premura, perchè vorrei poterla soccorrere, darle un buon parere,
+sollevarle l'animo....»
+
+Il fatto
+
+find files in src/metal
+
+src/core/file_000.c
+src/core/file_001.c
+src/core/file_002.c
+src/core/file_003.c
+src/core/file_004.c
+src/core/file_005.c
+src/core/file_006.c
+src/core/file_007.c
+src/core/file_008.c
+src/core/file_009.c
+src/core/file_010.c
+src/core/file_011.c
+src/core/file_012.c
+src/core/file_013.c
+src/core/file_014.c
+src/core/file_015.c
+src/core/file_016.c
+src/core/file_017.c
+src/core/file_018.c
+src/core/file_019.c
+src/core/file_020.c
+src/core/file_021.c
+src/core/file_022.c
+src/core/file_023.c
+src/core/file_024.c
+src/core/file_025.c
+src/core/file_026.c
+src/core/file_027.c
+src/core/file_028.c
+src/core/file_029.c
+src/core/file_030.c
+src/c
+
+Review this Bash snippet for quoting bugs: for f in $FILES; do cp $f $DEST; done
+
+Translate this English text to Polish (polski):
+
+This model is running locally and does not send the prompt to a remote API.
+
+Review this excerpt for correctness risks, memory lifetime issues, and performance bottlenecks.
+
+File: ds4_metal.m
+
+```c
+ffer> mask_buffer =
+        ds4_gpu_new_transient_buffer(mask_bytes, "ds4_flash_attn_mask");
+    if (!mask_buffer ||
+        !ds4_gpu_ensure_scratch_buffer(&g_flash_attn_kv_buffer,
+                                         &g_flash_attn_kv_bytes,
+                                         kv_bytes,
+                                         "ds4_flash_attn_kv_f16") ||
+        !ds4_gpu_ensure_scratch_buffer(&g_flash_attn_pad_buffer,
+                                         &g_flash_attn_pad_bytes,
+                                
+
+Given this transcript and the code excerpts, explain the rendering state model that avoids flicker and why input handling must be consumed only at safe points.
+
+USER: The benchmark TUI flickers after I press arrows.
+ASSISTANT TOOL_CALL bash: git show 5b92e9b:ds4_eval.c | sed -n '1100,1260p'
+TOOL_RESULT:
+old renderer writes left panel only at safe boundaries and streams sampled bytes only in the right panel.
+
+USER: Return to that model. Add raw mode and a stdin thread, but do not interleave writes.
+ASSISTANT TOOL_CALL bash: ./ds4-eval --questions 2 --trace /tmp/eval.trace
+TOOL_RESULT:
+screen ok; arrows move selection; running case continues wi
+
+Identify the tone, intended audience, and two implied assumptions in the passage.
+
+Passage:
+The warehouse robot failed only on rainy days. Engineers first blamed the wheel encoders, then the floor markers, then the routing software. A night-shift operator finally noticed that wet umbrellas left small puddles near the entrance, and the robot slowed down whenever its front sensor saw reflected ceiling lights. The fix was a mat, a hood over the sensor, and a dashboard note that credited the operator by name.
+
+sa mostrare i denti, e farsi stimare, gli si porta
+rispetto; e, appunto perchè lei non vuol mai dir la sua ragione, siam
+ridotti a segno che tutti vengono, con licenza, a....»
+
+«Volete tacere?»
+
+«Io taccio subito; ma è però certo che, quando il mondo s'accorge che
+uno, sempre, in ogni incontro, è pronto a calar le....»
+
+«Volete tacere? È tempo ora di dir codeste baggianate?»
+
+«Basta: ci penserà questa notte; ma intanto non cominci a farsi male da
+sè, a rovinarsi la salute; mangi un boccone.»
+
+«Ci penserò io,» rispose, brontolando, don Abbondio: «sicuro; io ci
+penserò, io ci ho da pensare.» E s'alzò, continuando: «non voglio
+prender niente; ni
+
+hello
+Hello. What would you like to work on?
+hello
+Hello. What would you like to work on?
+
+Translate a denormalized event table query into a window-function query with row_number().
+
+Translate this English text to Italian (italiano):
+
+Please keep the answer concise, but do not omit the important edge cases.
+
+Explain what this code does and identify the inference stage it belongs to.
+
+File: metal/flash_attn.metal
+
+```metal
+lo[ii][2] += simd_shuffle_down(lo[ii][2],  1);
+                        lo[ii][3] += simd_shuffle_down(lo[ii][3],  1);
+                    }
+                }
+
+                if ((DV4/NL % NW == 0) || ty == 0) {
+                    FOR_UNROLL (short ii = 0; ii < DV4/NL; ++ii) {
+                        so4[ii*NL] += lo[ii];
+                    }
+                }
+            }
+        }
+
+        if (FC_flash_attn_ext_vec_has_sinks && sgitg == 0 && iwg == 0) {
+            const float m = M;
+            const float s = tiisg == 0 ?
+
+Read the following repository excerpts as one long context. Identify the three most important invariants for correctness and the two most likely performance bottlenecks.
+
+### gguf-tools/quality-testing/README.md chunk 0
+# Official-Continuation Quality Testing
+
+This directory contains the 100 prompts and scripts used to compare local GGUF
+variants against official DeepSeek V4 Flash continuations.
+
+The metric is target-token negative log likelihood: collect a deterministic
+official continuation, then ask each local GGUF how much probability it assigns
+to that exact continuation token by token.  This avoids judging quality from one
+sampled answe
+
+Write an academic-style abstract for the passage in 120 words or fewer.
+
+Passage:
+When the archive digitized its index cards, the scanner captured every coffee stain and pencil mark. Some volunteers wanted to clean the images automatically, but the archivist objected. The stains sometimes showed which boxes had been handled during a flood, and the pencil marks showed corrections made before the typed catalog existed. The project therefore stored both a clean transcription and the original image side by side.
+
+er le nozze;--e, se posso
+tenere a bada, per questi pochi giorni, quel ragazzone, ho poi due
+mesi di respiro; e, in due mesi, può nascer di gran cose.--Ruminò
+pretesti da metter in campo; e, benchè gli paressero un po' leggieri,
+pur s'andava rassicurando col pensiero che la sua autorità gli avrebbe
+fatti parer di giusto peso, e che la sua antica esperienza gli darebbe
+gran vantaggio sur un giovanotto ignorante.--Vedremo,--diceva tra
+sè:--egli pensa alla morosa; ma io penso alla pelle: il più interessato
+son io, lasciando stare che sono il più accorto. Figliuol caro, se tu
+ti senti il bruciore addosso, non so che dire; ma io non voglio andarne
+
+hello
+Hello. What would you like to work on?
+
+Write a small Go HTTP handler that validates JSON input and returns structured errors.
+
+Translate this English text to Swedish (svenska):
+
+If the cache is cold, prefill is slower; once the prefix is reused, generation can start sooner.
+
+Trova bug sottili e spiega quali invarianti dell'inferenza possono rompersi.
+
+File: ds4_metal.m
+
+```c
+&gate_args,
+                                                  up_buf,
+                                                  (NSUInteger)up_inner,
+                                                  xbuf,
+                                                  ds4_gpu_tensor_offset(x),
+                                                  upbuf,
+                                                  ds4_gpu_tensor_offset(up),
+                                                  selectedbuf,
+                                                  ds4_gpu_tensor_offset(selec
+
+Compare these documents. Identify three tensions between benchmark quality, imatrix representativeness, and disk-cache behavior, then propose a practical compromise for each.
+
+### README.md chunk 3
+ault model path used by both binaries. Pass `-m` to
+select another supported GGUF from `./gguf/`. Run `./ds4 --help` and
+`./ds4-server --help` for the full flag list.
+
+## Speed
+
+These are single-run Metal CLI numbers with `--ctx 32768`, `--nothink`, greedy
+decoding, and `-n 256`. The short prompt is a normal small Italian story
+prompt. The long prompts exercise chunked prefill plus long-context decode.
+Q4 requires the larger-memory machine class, s
+
+Compress the passage to at most 90 words without losing the causal chain.
+
+Passage:
+When the archive digitized its index cards, the scanner captured every coffee stain and pencil mark. Some volunteers wanted to clean the images automatically, but the archivist objected. The stains sometimes showed which boxes had been handled during a flood, and the pencil marks showed corrections made before the typed catalog existed. The project therefore stored both a clean transcription and the original image side by side.
+
+o aveva messi gli occhi addosso a Lucia, era divenuto massaio,
+si trovava provvisto bastantemente, e non aveva a contrastar con la
+fame. Comparve davanti a don Abbondio, in gran gala, con penne di vario
+colore al cappello, col suo pugnale del manico bello, nel taschino de'
+calzoni, con una cert'aria di festa e nello stesso tempo di bravería,
+comune allora anche agli uomini più quieti. L'accoglimento incerto
+e misterioso di don Abbondio fece un contrapposto singolare ai modi
+gioviali e risoluti del giovinotto.
+
+--Che abbia qualche pensiero per la testa,--argomentò Renzo tra sè, poi
+disse: «son venuto, signor curato, per sapere a che ora le com
+
+find TODO comments
+
+ds4_server.c:842:    // TODO: revisit when streaming usage is finalized
+
+Done. Output above.
+
+Convert this C++ RAII wrapper to avoid double-close after move assignment.
+
+Translate this English text to German (Deutsch):
+
+If the cache is cold, prefill is slower; once the prefix is reused, generation can start sooner.
+
+Trova bug sottili e spiega quali invarianti dell'inferenza possono rompersi.
+
+File: ds4_metal.m
+
+```c
+sign) uint8_t owner;
+@end
+
+@implementation DS4MetalTensor
+@end
+
+static DS4MetalTensor *ds4_gpu_tensor_obj(ds4_gpu_tensor *tensor) {
+    return (__bridge DS4MetalTensor *)tensor;
+}
+
+static const DS4MetalTensor *ds4_gpu_tensor_const_obj(const ds4_gpu_tensor *tensor) {
+    return (__bridge const DS4MetalTensor *)tensor;
+}
+
+static id<MTLBuffer> ds4_gpu_tensor_buffer(const ds4_gpu_tensor *tensor) {
+    if (!tensor) return nil;
+    const DS4MetalTensor *obj = ds4_gpu_tensor_const_obj(tensor);
+    return obj.buffer;
+}
+
+static NSUInteger ds4_gpu_tens
+
+Read these repository excerpts as one long context. Explain how prompt rendering, KV disk-cache lookup, and tool replay interact. Identify two ways a future patch could accidentally cause a useless re-prefill.
+
+### ds4_server.c chunk 1
+ap2);
+    va_end(ap2);
+    b->len += (size_t)n;
+}
+
+static char *buf_take(buf *b) {
+    if (!b->ptr) return xstrdup("");
+    char *p = b->ptr;
+    memset(b, 0, sizeof(*b));
+    return p;
+}
+
+static void buf_free(buf *b) {
+    free(b->ptr);
+    memset(b, 0, sizeof(*b));
+}
+
+static void json_ws(const char **p) {
+    while (**p && isspace((unsigned char)**p)) (*p)++;
+}
+
+static bool json_lit(const char **p, const char
+
+Write a constructive critique of the decision or design described in the passage.
+
+Passage:
+The bookshop window once displayed bestsellers in perfect rows. A new bookseller replaced them with pairs: a cookbook beside a travel memoir, a history beside a novel, a children's atlas beside a book about birds. Sales became less predictable but more varied. Customers said the window felt like a conversation instead of a ranking.
+
+ti?»
+
+«_Error_, _conditio_, _votum_, _cognatio_, _crimen_, _Cultus
+disparitas_, _vis_, _ordo_, _ligamen_, _honestas_, _Si sis affinis_,...»
+
+cominciava don Abbondio, contando sulla punta delle dita.
+
+«Si piglia gioco di me?» interruppe il giovine. «Che vuol ch'io faccia
+del suo _latinorum_?»
+
+«Dunque, se non sapete le cose, abbiate pazienza, e rimettetevi a chi
+le sa.»
+
+«Orsù!...»
+
+«Via, caro Renzo, non andate in collera, che son pronto a fare....
+tutto quello che dipende da me. Io, io vorrei vedervi contento; vi
+voglio bene io. Eh!... quando penso che stavate così bene; cosa vi
+mancava? V'è saltato il grillo di maritarvi....»
+
+«Che discorsi
+
+note that streaming is on
+
+todo updated: 2 open, 0 done
+
+Done. Output above.
+
+Explain the borrow-checker error in a Rust iterator adapter that returns references into a temporary Vec.
+
+Translate this English text to Portuguese (português):
+
+The database migration must preserve existing rows and remain safe under concurrent writes.
+
+Suggest a minimal correctness-preserving optimization for this excerpt.
+
+File: ds4_server.c
+
+```c
+= s ? s : ""; *s;) {
+        if (!strncmp(s, end, endlen)) {
+            buf_puts(b, "\\u003c");
+            s++;
+        } else {
+            buf_putc(b, *s++);
+        }
+    }
+}
+
+static void append_dsml_arg(buf *b, const json_arg *arg) {
+    buf_puts(b, "<｜DSML｜parameter name=\"");
+    append_dsml_attr_escaped(b, arg->key);
+    buf_puts(b, "\" string=\"");
+    buf_puts(b, arg->is_string ? "true" : "false");
+    buf_puts(b, "\">");
+    if (arg->is_string) append_dsml_parameter_text(b, arg->value);
+    else append_dsml_json_literal(b, arg->value)
+
+Read the long agent transcript and trace. Diagnose the likely source of the wasted work and propose the next file/function to inspect first.
+
+USER: The server resumed an old coding session and got slower after a tool call.
+ASSISTANT TOOL_CALL bash: rg -n "canonicalization|responses replay|kv cache hit" ds4_server.c
+TOOL_RESULT:
+ds4_server.c:1646:static void append_tools_prompt_text(buf *b, const char *tool_schemas) {
+ds4_server.c:1922:        append_tools_prompt_text(&system, tool_schemas);
+
+ASSISTANT: The first grep hit points to the renderer; I need logs next.
+USER: Here is the trace excerpt. Do not change protocol semantics, only avoid use
+
+Compare the passage with a similar situation from another field, making the analogy explicit.
+
+Passage:
+The language class stopped beginning with grammar charts and started with lost-and-found objects: a glove, a ticket, a key, a cracked phone case. Students described who might own each item and what had happened before it was lost. Grammar still appeared, but as a tool for making the story precise. Attendance improved because every lesson began with a small mystery.
+
+'amorevolezza timida e premurosa: «via, via, non v'alterate, per amor
+del cielo. Vedrò, cercherò se, in una settimana....»
+
+«E a Lucia che devo dire?»
+
+«Ch'è stato un mio sbaglio.»
+
+«E i discorsi del mondo?»
+
+«Dite pure a tutti, che ho sbagliato io, per troppa furia, per troppo
+buon cuore: gettate tutta la colpa addosso a me. Posso parlar meglio?
+via, per una settimana.»
+
+«E poi, non ci sarà più altri impedimenti?»
+
+«Quando vi dico....»
+
+«Ebbene: avrò pazienza per una settimana; ma ritenga bene che, passata
+questa, non m'appagherò più di chiacchiere. Intanto la riverisco.» E
+così detto, se n'andò, facendo a don Abbondio un inchino men profond
+
+fix typo in README
+
+edit applied: 1 occurrence replaced
+
+Done. Output above.
+
+Convert a Ruby script from slurping a file to enumerating lines lazily.
+
+Translate this English text to Spanish (español):
+
+Please keep the answer concise, but do not omit the important edge cases.
+
+Explain what this code does and identify the inference stage it belongs to.
+
+File: ds4_metal.m
+
+```c
+ash_attn_pad_buffer offset:0 atIndex:6];
+    [enc setBuffer:g_flash_attn_blk_buffer offset:0 atIndex:7];
+    [enc setBuffer:headsbuf offset:ds4_gpu_tensor_offset(heads) atIndex:8];
+    [enc setThreadgroupMemoryLength:shared_bytes atIndex:0];
+    [enc dispatchThreadgroups:MTLSizeMake(nblk1, n_head, 1)
+         threadsPerThreadgroup:MTLSizeMake(32, nsg, 1)];
+    ds4_gpu_end_compute_encoder(cb, enc);
+
+    return 1;
+}
+
+static int ds4_gpu_encode_flash_attention_prefill_static_mixed_heads_vec(
+        id<MTLCommandBuffer>   cb,
+        ds4_gpu_tenso
+
+Read the following repository excerpts as one long context. Identify the three most important invariants for correctness and the two most likely performance bottlenecks.
+
+### ds4_metal.m chunk 0
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+#include <float.h>
+#include <time.h>
+#include <unistd.h>
+#include <sys/sysctl.h>
+
+#include "ds4.h"
+#include "ds4_gpu.h"
+
+/*
+ * Objective-C Metal glue for the C engine.
+ *
+ * The C code owns model semantics and graph scheduling.  This file owns only
+ * Metal objects: device/queue/library setup, mmap
+
+Translate the passage into natural Spanish, preserving names and concrete details.
+
+Passage:
+The bakery changed its queue after the owner realized that customers waiting for coffee blocked the bread shelves. A painted line on the floor helped for a week, then failed during the Saturday rush. The best solution was less decorative: move the sugar, cups, and lids away from the register. Average waiting time fell, and the staff stopped having to apologize for a problem that had never been caused by impatience.
+
+caro Renzo.»
+
+«È vero,» riprese questo, sempre più confermandosi ne' suoi sospetti;
+e, cercando d'accostarsi più alla questione, «è vero,» soggiunse, «ma
+tocca ai preti a trattar male co' poveri?»
+
+«Sentite, Renzo; io non posso dir niente, perchè.... non so niente; ma
+quello che vi posso assicurare è che il mio padrone non vuol far torto,
+nè a voi nè a nessuno; e lui non ci ha colpa.»
+
+«Chi è dunque che ci ha colpa?» domandò Renzo, con un cert'atto
+trascurato, ma col cuor sospeso, e con l'orecchio all'erta.
+
+«Quando vi dico che non so niente.... In difesa del mio padrone, posso
+parlare; perchè mi fa male sentire che gli si dia carico di voler
+
+note that streaming is on
+
+todo updated: 2 open, 0 done
+
+Done. Output above.
+
+Implement a Rust LRU cache skeleton using HashMap plus a linked list index arena.
+
+Translate this English text to Polish (polski):
+
+If the cache is cold, prefill is slower; once the prefix is reused, generation can start sooner.
+
+Explain what this code does and identify the inference stage it belongs to.
+
+File: ds4.c
+
+```c
+g->layer_n_index_comp[il],
+                                                                    &decode_index_stage_t0);
+                }
+                /* Decode used to materialize a dense compressed-row mask and
+                 * call the generic gathered FlashAttention wrapper below.
+                 * That wrapper scans every compressed row and rejects long
+                 * contexts once raw+compressed rows exceed 8192.  Ratio-4 DS4
+                 * attention is sparse after indexer top-k, so use the private
+                 * indexed att
+
+Read these long code excerpts and summarize the dataflow from routed expert selection through MoE execution. Name the tensors whose value distribution matters for imatrix collection.
+
+### ds4.c
+(unavailable)
+
+### ds4_metal.m chunk 3
+_batch_cb) {
+        *owned = 0;
+        return g_batch_cb;
+    }
+    *owned = 1;
+    return [g_queue commandBuffer];
+}
+
+static id<MTLComputeCommandEncoder> ds4_gpu_compute_encoder(id<MTLCommandBuffer> cb) {
+    if (g_batch_cb && cb == g_batch_cb) {
+        if (!g_batch_enc) g_batch_enc = [cb computeCommandEncoder];
+        return g_batch_enc;
+    }
+    return [cb computeCommandEncoder];
+}
+
+static void ds4_gpu_end
+
+Rewrite the passage as a formal memo while preserving every factual detail.
+
+Passage:
+A neighborhood map drawn by residents looked inaccurate to professional surveyors because distances were distorted. The bus stop, pharmacy, laundromat, and playground appeared much larger than the courthouse or bank. The planner kept the distortion because it revealed what official maps often hide: the city experienced by walking with a stroller, carrying groceries, or looking for shade is not the same city measured from above.
+
+ene, la mano sul manico del coltello che gli usciva
+dal taschino.
+
+«Misericordia!» esclamò con voce fioca don Abbondio.
+
+«Lo voglio sapere.»
+
+«Chi v'ha detto....»
+
+«No, no; non più fandonie. Parli chiaro e subito.»
+
+«Mi volete morto?»
+
+«Voglio sapere ciò che ho ragion di sapere.»
+
+«Ma se parlo, son morto. Non m'ha da premere la mia vita?»
+
+«Dunque parli.»
+
+Quel «dunque» fu proferito con una tale energia, l'aspetto di Renzo
+divenne così minaccioso, che don Abbondio non potè più nemmen supporre
+la possibilità di disubbidire.
+
+«Mi promettete, mi giurate,» disse «di non parlarne con nessuno, di non
+dir mai...?»
+
+«Le prometto che fo uno sproposito
+
+list .metal kernels
+
+metal/dsv4_hc.metal
+metal/moe.metal
+metal/sampling.metal
+
+Done. Output above.
+
+Debug this JavaScript async loop that accidentally runs requests sequentially.
+
+Translate this English text to Romanian (română):
+
+Please keep the answer concise, but do not omit the important edge cases.
+
+Suggest a minimal correctness-preserving optimization for this excerpt.
+
+File: ds4.c
+
+```c
+down, model, layer->ffn_down_exps, mid, expert);
+            snprintf(name, sizeof(name), "blk.%u expert %u down", il, expert);
+            print_vec_stats(name, down, DS4_N_EMBD);
+            for (int j = 0; j < DS4_N_EMBD; j++) out[j] += down[j];
+        }
+    }
+
+    free(midq);
+    free(xq);
+    free(down);
+    free(mid_all);
+    free(mid);
+    free(up);
+    free(gate);
+}
+
+/* Decode version of routed MoE: same math as layer_routed_moe_one(), but all
+ * large temporaries come from the persistent scratch arena. */
+static void layer_routed_moe_one_preal
+
+Given this long benchmark CSV excerpt, describe the trend without overfitting to single-row noise. Name one plausible reason prefill and generation slopes differ.
+
+ctx_tokens=2048,prefill_tps=232.40,gen_tps=19.00,kvcache_bytes=52184460
+ctx_tokens=4096,prefill_tps=230.30,gen_tps=18.92,kvcache_bytes=80373132
+ctx_tokens=6144,prefill_tps=228.20,gen_tps=18.84,kvcache_bytes=108561804
+ctx_tokens=8192,prefill_tps=226.10,gen_tps=18.76,kvcache_bytes=136750476
+ctx_tokens=10240,prefill_tps=224.00,gen_tps=18.68,kvcache_bytes=164939148
+ctx_tokens=12288,prefill_tps=221.90,gen_tps=18.60,kvcache_bytes=193127820
+ctx_tokens=14336,prefill_tps=219.80,gen_tps=18.5
+
+Compare the passage with a similar situation from another field, making the analogy explicit.
+
+Passage:
+At the repair cafe, people brought lamps, radios, torn jackets, and a clock that had stopped after forty years. The volunteers did not promise success. They promised to explain what they were trying, label the parts they removed, and say when replacement would cost more than repair. The most popular table was not electronics or sewing, but the one where children took apart broken toys to see how gears and springs worked.

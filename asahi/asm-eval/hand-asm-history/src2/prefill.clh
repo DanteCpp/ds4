@@ -1,0 +1,138 @@
+/* Four-token register tiles. Each quantized weight vector feeds four RHS
+ * columns, preserving decode's lane partition and accumulation order. */
+GROUP_KERNEL(128) mm_q8(global Args *a) {
+    local float sh[32];uint tid=get_local_id(0),lane=tid%32,sg=tid/32;
+    uint rows=(a->n[1]+1)/2,group=get_group_id(0),r0=(group%rows)*2,t0=(group/rows)*4;
+    uint nb=a->n[0]/32;float sums[8]={0};
+    for(uint b=sg*8+lane/4;b<nb;b+=32) {
+        uint j=(lane%4)*8;float4 x0[4],x1[4];
+        for(uint t=0;t<4;t++)if(t0+t<a->n[2]) {
+            global float *x=P(2)+(ulong)(t0+t)*a->n[3]+b*32+j;
+            x0[t]=vload4(0,x);x1[t]=vload4(0,x+4);
+        }
+        for(uint r=0;r<2;r++)if(r0+r<a->n[1]) {
+            global uchar *w=(global uchar*)a->p[1]+((ulong)(r0+r)*nb+b)*34;
+            float4 q0=convert_float4(vload4(0,(global char*)w+2+j));
+            float4 q1=convert_float4(vload4(0,(global char*)w+6+j));
+            float d=convert_float(*(global half*)w);
+            for(uint t=0;t<4;t++)if(t0+t<a->n[2]) {
+                float s=0;for(uint k=0;k<4;k++)s=fma(q0[k],x0[t][k],s);
+                for(uint k=0;k<4;k++)s=fma(q1[k],x1[t][k],s);
+                sums[t*2+r]=fma(s,d,sums[t*2+r]);
+            }
+        }
+    }
+    for(uint i=0;i<8;i++){float s=sub_group_reduce_add(sums[i]);if(!lane)sh[i*4+sg]=s;}
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if(!sg)for(uint t=0;t<4;t++)for(uint r=0;r<2;r++) {
+        float s=sub_group_reduce_add(lane<4?sh[(t*2+r)*4+lane]:0);
+        if(!lane&&t0+t<a->n[2]&&r0+r<a->n[1])P(0)[(ulong)(t0+t)*a->n[4]+r0+r]=s;
+    }
+}
+GROUP_KERNEL(256) mm_small(global Args *a) {
+    local float sh[64];uint tid=get_local_id(0),lane=tid%32,sg=tid/32;
+    uint rows=(a->n[1]+1)/2,group=get_group_id(0),r0=(group%rows)*2,t0=(group/rows)*4;
+    uint n=a->n[0];float sums[8]={0};
+    for(uint b=sg*16+lane/2;b<n/32;b+=128) {
+        uint j=b*32+(lane%2)*16;
+        float sum[8]={0};
+        for(uint k=0;k<4;k++) {
+            float4 x[4];for(uint t=0;t<4;t++)if(t0+t<a->n[2])x[t]=vload4(0,P(2)+(ulong)(t0+t)*a->n[3]+j+k*4);
+            for(uint r=0;r<2;r++)if(r0+r<a->n[1]) {
+                ulong off=(ulong)(r0+r)*n+j+k*4;
+                float4 w=a->n[5]==1?convert_float4(vload4(0,H(1)+off)):vload4(0,P(1)+off);
+                for(uint t=0;t<4;t++)if(t0+t<a->n[2])sum[t*2+r]+=dot(w,x[t]);
+            }
+        }
+        for(uint i=0;i<8;i++)sums[i]+=sum[i];
+    }
+    for(uint j=(n/32)*32+tid;j<n;j+=256)for(uint r=0;r<2;r++)if(r0+r<a->n[1]) {
+        ulong off=(ulong)(r0+r)*n+j;float w=a->n[5]==1?convert_float(H(1)[off]):P(1)[off];
+        for(uint t=0;t<4;t++)if(t0+t<a->n[2])sums[t*2+r]=fma(w,P(2)[(ulong)(t0+t)*a->n[3]+j],sums[t*2+r]);
+    }
+    for(uint i=0;i<8;i++){float s=sub_group_reduce_add(sums[i]);if(!lane)sh[i*8+sg]=s;}
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if(!sg)for(uint t=0;t<4;t++)for(uint r=0;r<2;r++) {
+        float s=sub_group_reduce_add(lane<8?sh[(t*2+r)*8+lane]:0);
+        if(!lane&&t0+t<a->n[2]&&r0+r<a->n[1])P(0)[(ulong)(t0+t)*a->n[4]+r0+r]=s;
+    }
+}
+/* Selected-expert matrix tiles use token/slot mappings, so each gate/up/down
+ * triple is bound once for every occurrence of that expert in the chunk. */
+static float2 iq2_block2(global uchar *w,private float *x,private float *y,
+                         local uchar *table,uint part) {
+    global uchar *p=w+2+part*8;
+    uint aux=(uint)p[4]|((uint)p[5]<<8)|((uint)p[6]<<16)|((uint)p[7]<<24);
+    float2 sum=0;
+    for(uint k=0;k<4;k++) {
+        local uchar *q=table+(uint)p[k]*8;uint signs=table[2048+((aux>>(7*k))&127)];
+        for(uint j=0;j<8;j++)sum=fma((float2)(x[k*8+j],y[k*8+j]),
+            (float2)((float)q[j]*((signs&(1u<<j))?-1.0f:1.0f)),sum);
+    }
+    return sum*(convert_float(*(global half*)w)*(.5f+(float)(aux>>28)));
+}
+KERNEL mm_moe_gate(global Args *a) {
+    local uchar table[2176];iq2_table((global uchar*)a->p[4],table);
+    uint groups=(a->n[1]+3)/4,group=get_group_id(0),r0=(group%groups)*4,t0=(group/groups)*2;
+    uint lane=get_local_id(0),nb=a->n[0]/256;
+    uint m0=a->n[4+t0],m1=t0+1<a->n[2]?a->n[5+t0]:m0;
+    float2 g[4]={0},u[4]={0};
+    for(uint b32=lane;b32<nb*8;b32+=32) {
+        float x[32],y[32];
+        for(uint j=0;j<32;j++) {
+            x[j]=P(2)[(ulong)(m0/6)*a->n[3]+b32*32+j];
+            y[j]=P(2)[(ulong)(m1/6)*a->n[3]+b32*32+j];
+        }
+        for(uint r=0;r<4;r++)if(r0+r<a->n[1]) {
+            ulong off=((ulong)(r0+r)*nb+b32/8)*66;
+            g[r]+=iq2_block2((global uchar*)a->p[1]+off,x,y,table,b32%8);
+            u[r]+=iq2_block2((global uchar*)a->p[3]+off,x,y,table,b32%8);
+        }
+    }
+    for(uint r=0;r<4;r++)for(uint t=0;t<2;t++) {
+        float s=sub_group_reduce_add(g[r][t])*.25f,v=sub_group_reduce_add(u[r][t])*.25f;
+        if(!lane&&t0+t<a->n[2]&&r0+r<a->n[1]) {
+            uint m=t?m1:m0;float c=a->f[0];if(c>1e-6f){s=fmin(s,c);v=clamp(v,-c,c);}
+            P(0)[(ulong)(m/6)*a->n[3]+(m%6)*a->n[1]+r0+r]=
+                (s/(1+model_exp(-s)))*v*P(5)[(ulong)(m/6)*a->n[3]+m%6];
+        }
+    }
+}
+static float2 q2_block2(global uchar *w,global float *x,global float *y,uint lane) {
+    uint iq=(lane%8)/4,ir=lane%4,is=ir/2;
+    global uchar *sc=w+8*iq+is;global ushort *qs=(global ushort*)(w+16)+16*iq+4*ir;
+    x+=128*iq+8*ir;y+=128*iq+8*ir;
+    float4 sx=0,sy=0,ax1=0,ax2=0,ay1=0,ay2=0;
+    for(uint i=0;i<8;i++){sx+=(float4)(x[i],x[i+32],x[i+64],x[i+96]);sy+=(float4)(y[i],y[i+32],y[i+64],y[i+96]);}
+    for(uint i=0;i<8;i+=2) {
+        uint q=qs[i/2];float4 lo=convert_float4((uint4)(q&3,q&12,q&48,q&192));
+        float4 hi=convert_float4((uint4)(q&768,q&3072,q&12288,q&49152));
+        ax1=fma((float4)(x[i],x[i+32],x[i+64],x[i+96]),lo,ax1);
+        ax2=fma((float4)(x[i+1],x[i+33],x[i+65],x[i+97]),hi,ax2);
+        ay1=fma((float4)(y[i],y[i+32],y[i+64],y[i+96]),lo,ay1);
+        ay2=fma((float4)(y[i+1],y[i+33],y[i+65],y[i+97]),hi,ay2);
+    }
+    float4 vx=ax1+ax2*(1.0f/256),vy=ay1+ay2*(1.0f/256);
+    float d=convert_float(*(global half*)(w+80)),m=convert_float(*(global half*)(w+82))*(1.0f/16);
+    float2 pos=(((float2)(vx.x,vy.x)*(sc[0]&15)+(float2)(vx.y,vy.y)*(sc[2]&15)*.25f)+
+        (float2)(vx.z,vy.z)*(sc[4]&15)*.0625f)+(float2)(vx.w,vy.w)*(sc[6]&15)*.015625f;
+    float2 neg=(((float2)(sx.x,sy.x)*(sc[0]&240)+(float2)(sx.y,sy.y)*(sc[2]&240))+
+        (float2)(sx.z,sy.z)*(sc[4]&240))+(float2)(sx.w,sy.w)*(sc[6]&240);
+    return d*pos-m*neg;
+}
+KERNEL mm_moe_down(global Args *a) {
+    uint groups=(a->n[1]+3)/4,group=get_group_id(0),r0=(group%groups)*4,t0=(group/groups)*2;
+    uint lane=get_local_id(0),nb=a->n[0]/256;
+    uint m0=a->n[4+t0],m1=t0+1<a->n[2]?a->n[5+t0]:m0;
+    global float *x=P(2)+(ulong)(m0/6)*a->n[3]+(m0%6)*a->n[0];
+    global float *y=P(2)+(ulong)(m1/6)*a->n[3]+(m1%6)*a->n[0];
+    float2 sums[4]={0};
+    for(uint b=lane/8;b<nb;b+=4)for(uint r=0;r<4;r++)if(r0+r<a->n[1])
+        sums[r]+=q2_block2((global uchar*)a->p[1]+((ulong)(r0+r)*nb+b)*84,x+b*256,y+b*256,lane);
+    for(uint r=0;r<4;r++)for(uint t=0;t<2;t++) {
+        float v=sub_group_reduce_add(sums[r][t]);
+        if(!lane&&t0+t<a->n[2]&&r0+r<a->n[1]) {
+            uint m=t?m1:m0;P(0)[(ulong)(m/6)*a->n[3]+(m%6)*a->n[1]+r0+r]=v;
+        }
+    }
+}

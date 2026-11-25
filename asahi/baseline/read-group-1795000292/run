@@ -1,0 +1,4 @@
+#!/bin/bash
+set -eu
+d=$(dirname "$0")
+DS4_ASAHI_PROFILE=1 "$1" --model gguf/DeepSeek-V4-Flash-IQ2XXS-w2Q2K-AProjQ8-SExpQ8-OutQ8-chat-v2-imatrix-0731.gguf --prompt-file asahi/streaming-workload.txt --ssd-streaming-cache-experts 16GB --ctx-start 16 --ctx-max 16 --ctx-alloc 256 --gen-tokens 32 --teacher-forced-decode --warmup-runs 0 --csv "$d/$2.csv" > "$d/$2.stdout" 2> "$d/$2.log"

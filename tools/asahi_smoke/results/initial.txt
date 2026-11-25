@@ -1,0 +1,9 @@
+driver=asahi version=0.0.0
+gpu=G13C chip=6001 max_khz=1296000 vm=0x4000..0x7fffff8000
+allocation=PASS bytes=16777216 CPU_mapping=writeback GPU_mapping=read_write
+buffered_pread_into_GEM=PASS bytes=4194304 ms=5.416
+io_uring_setup=PASS result=0
+io_uring_register_GEM=FAIL result=-14 detail=Bad address
+O_DIRECT_into_GEM=PASS bytes=4194304 errno=0 detail=Success ms=0.459
+native_copy_submit_wait_ms=0.320
+native_GPU_read_DeepSeek_streamed_bytes=PASS bytes=4194304 source_offset=14630912

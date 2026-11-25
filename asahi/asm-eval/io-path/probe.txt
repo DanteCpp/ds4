@@ -1,0 +1,9 @@
+device /dev/dri/renderD128
+DRM_CAP_PRIME=0x3 (1=import,2=export)
+/dev/udmabuf accessible
+O_DIRECT pread into GEM mmap: 2162688 (ok)
+io_uring O_DIRECT read into GEM mmap: 2162688 (ok)
+O_DIRECT GEM bytes match buffered read: yes (2162688)
+QD1 O_DIRECT 2.16MB: into GEM 0.896 ms, into malloc 1.831 ms (mean of 20)
+memcpy malloc->GEM mmap: 41.42 GiB/s single thread
+memcpy GEM mmap->malloc: 41.25 GiB/s single thread
