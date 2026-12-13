@@ -797,7 +797,8 @@ int main(int argc, char **argv) {
     const bool distributed =
         cfg.dist.role == DS4_DISTRIBUTED_COORDINATOR ||
         cfg.tp.role == DS4_TP_LEADER;
-    const bool speculative = cfg.dspark && ds4_engine_mtp_draft_tokens(engine) > 1;
+    const bool speculative = (cfg.dspark || (cfg.mtp_path != NULL && ds4_engine_is_qwen35(engine))) &&
+                             ds4_engine_mtp_draft_tokens(engine) > 1;
     if (cfg.dspark && !speculative) {
         fprintf(stderr, "ds4-bench: DSpark support model did not enable speculative decoding\n");
         if (out != stdout) fclose(out);

@@ -4747,3 +4747,137 @@ int ds4_vulkan_streaming_seed(uint64_t go, uint64_t uo, uint64_t dw,
     stream_start_batch(&entry, 1);
     return expert_wait_batch() && entry->valid;
 }
+
+/* Dense Qwen3.5 (4B/9B) packed Vulkan kernel dispatch helpers. */
+static bool g_q35_tiled, g_q35_mixed;
+
+unsigned ds4_vk_q35_init(void) {
+    if (!ds4_gpu_init()) return 0;
+    unsigned wave = g_vk.subgroup.subgroupSize;
+    if (g_vk.props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU ||
+        !(g_vk.subgroup.supportedOperations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) ||
+        (wave != 32 && wave != 64))
+        return 0;
+    const char *opt = getenv("DS4_Q35_GEMM");
+    bool vega = g_vk.props.vendorID == 0x1002 && wave == 64;
+    g_q35_tiled = (opt ? atoi(opt) != 0 : vega) && vk_smem_ok(8320);
+    g_q35_mixed = g_q35_tiled && (opt ? atoi(opt) == 2 : vega) && vk_smem_ok(16640) &&
+                  g_vk.props.limits.maxComputeWorkGroupInvocations >= 256 &&
+                  g_vk.props.limits.maxComputeWorkGroupSize[0] >= 256;
+    return wave;
+}
+
+unsigned ds4_vk_q35_default_batch(void) {
+    return g_q35_mixed ? 256 : 32;
+}
+
+uint64_t ds4_vk_q35_address(ds4_gpu_tensor *t) {
+    return t->address;
+}
+
+static void q35_vk_launch(const char *shader, const void *pc, uint32_t bytes,
+                          unsigned x, unsigned y, unsigned z,
+                          const uint32_t *spec, int no_barrier) {
+    if (!vk_dispatch_core(shader, pc, bytes, x, y, z, NULL, spec, NULL, 0, NULL, 0, no_barrier)) {
+        fprintf(stderr, "ds4: dispatch failed for %s\n", shader);
+        exit(1);
+    }
+}
+
+void ds4_vk_q35_mat_dispatch(ds4_vk_q35_mat p, unsigned type, int no_barrier) {
+    if (g_q35_tiled && p.x && !p.ids && p.count >= 24 && (type == 8 || (type >= 12 && type <= 15))) {
+        uint32_t spec[] = {type, 0, 0};
+        bool wide = g_q35_mixed && p.count >= 96;
+        unsigned side = wide ? 128 : 64;
+        q35_vk_launch(wide ? "qwen35_mixed" : "qwen35_gemm", &p, sizeof p,
+                      (p.rows + side - 1) / side, (p.count + side - 1) / side, 1, spec, no_barrier);
+        return;
+    }
+    if (g_vk.subgroup.subgroupSize == 64 && p.x && !p.ids && p.count <= 4 &&
+        type >= 12 && type <= 15 && (p.cols & 255u) == 0u) {
+        unsigned nr = 4;
+        unsigned groups = (p.rows + nr - 1) / nr;
+        uint32_t spec[] = {type, nr, p.count};
+        q35_vk_launch("qwen35_mm4", &p, sizeof p, groups > 65535 ? 65535 : groups, 1,
+                      (groups + 65534) / 65535, spec, no_barrier);
+        return;
+    }
+    unsigned tile = p.count >= 4 ? 8 : p.count;
+    uint32_t spec[] = {type, g_vk.subgroup.subgroupSize, tile};
+    q35_vk_launch("qwen35_mm", &p, sizeof p, p.rows > 65535 ? 65535 : p.rows, (p.count + tile - 1) / tile,
+                  (p.rows + 65534) / 65535, spec, no_barrier);
+}
+
+bool ds4_vk_q35_swiglu_mat(ds4_vk_q35_mat p, unsigned type) {
+    if (g_vk.subgroup.subgroupSize != 64 || !p.x || !p.ids || p.count == 0 || p.count > 4 ||
+        type < 12 || type > 15 || (p.cols & 255u) != 0u)
+        return false;
+    unsigned nr = 2;
+    unsigned groups = (p.rows + nr - 1) / nr;
+    uint32_t spec[] = {type, 8u | nr, p.count};
+    q35_vk_launch("qwen35_mm4", &p, sizeof p, groups > 65535 ? 65535 : groups, 1,
+                  (groups + 65534) / 65535, spec, 0);
+    return true;
+}
+
+void ds4_vk_q35_op_dispatch(unsigned mode, ds4_vk_q35_op p, unsigned groups, int no_barrier) {
+    uint32_t spec[] = {mode, g_vk.subgroup.subgroupSize, 0};
+    q35_vk_launch("qwen35_ops", &p, sizeof p, groups, p.count, 1, spec, no_barrier);
+}
+
+void ds4_vk_q35_gdn_dispatch(ds4_vk_q35_gdn p, unsigned groups, unsigned tokens) {
+    q35_vk_launch("qwen_gdn", &p, sizeof p, groups, tokens, 1, NULL, 0);
+}
+
+void ds4_vk_q35_scan_dispatch(ds4_vk_q35_scan p) {
+    unsigned wave = g_vk.subgroup.subgroupSize;
+    uint32_t spec[] = {0, wave, 0};
+    q35_vk_launch(wave == 64 ? "qwen35_scan64" : "qwen35_scan", &p, sizeof p,
+                  wave == 64 ? 16 : 128, 32, 1, spec, 0);
+}
+
+void ds4_vk_q35_select(uint64_t scores, uint64_t partial, uint64_t result, unsigned vocab, uint64_t gather) {
+    unsigned wave = g_vk.subgroup.subgroupSize;
+    unsigned groups = (vocab + wave - 1) / wave;
+    if (groups > DS4_Q35_ARGMAX_GROUPS) groups = DS4_Q35_ARGMAX_GROUPS;
+    ds4_vk_q35_op_dispatch(DS4_Q35_ARGMAX, (ds4_vk_q35_op){scores, 0, partial, 0, vocab, 0, 1}, groups, 0);
+    ds4_vk_q35_op_dispatch(DS4_Q35_ARGMAX_FINAL, (ds4_vk_q35_op){scores, partial, result, gather, vocab, groups, 1}, 1, 0);
+}
+
+void ds4_vk_q35_attention(ds4_vk_q35_op p, uint64_t scores) {
+    if (!scores || g_vk.subgroup.subgroupSize != 64 ||
+        g_vk.props.limits.maxComputeWorkGroupInvocations < 512 ||
+        g_vk.props.limits.maxComputeWorkGroupSize[0] < 512 || !vk_smem_ok(16384)) {
+        ds4_vk_q35_op_dispatch(DS4_Q35_ATTN, p, 16, 0);
+        return;
+    }
+    if (p.count > 4 && p.pos + p.count > 16) {
+        struct {
+            uint64_t q, k, v, out, scores;
+            uint32_t pos, count, stride, pad;
+        } pc = {p.x, p.w, p.z, p.y, 0, p.pos, p.count, 0, 0};
+        q35_vk_launch("qwen35_attention", &pc, sizeof pc, (p.count + 15) / 16, 4, 1, (uint32_t[]){5, 512, 0}, 0);
+        return;
+    }
+    if (p.pos + p.count <= 64 || p.count > 4) {
+        ds4_vk_q35_op_dispatch(DS4_Q35_ATTN, p, 16, 0);
+        return;
+    }
+    if (p.pos < 64 && p.pos + p.count > 64) {
+        unsigned pre = 64 - p.pos;
+        ds4_vk_q35_op p0 = p;
+        p0.count = pre;
+        ds4_vk_q35_op_dispatch(DS4_Q35_ATTN, p0, 16, 0);
+        p.x += pre * 8192 * sizeof(float);
+        p.y += pre * 4096 * sizeof(float);
+        p.pos += pre;
+        p.count -= pre;
+    }
+    unsigned stride = (p.pos + p.count + 63) & ~63u;
+    struct {
+        uint64_t q, k, v, out, scores;
+        uint32_t pos, count, stride, pad;
+    } pc = {p.x, p.w, p.z, p.y, scores, p.pos, p.count, stride, 0};
+    q35_vk_launch("qwen35_attention", &pc, sizeof pc, stride / 64, 1, 8, (uint32_t[]){3, 64, p.count}, 0);
+    q35_vk_launch("qwen35_attention", &pc, sizeof pc, 16 * p.count, 1, 1, (uint32_t[]){4, 64, 0}, 0);
+}

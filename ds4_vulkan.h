@@ -75,4 +75,48 @@ int ds4_vulkan_repack_qwen4_moe(const void *model_map, uint64_t model_size,
  * it. Returns zero when no allocation failed since the last call. A NULL buf
  * only clears it. */
 int ds4_vulkan_take_alloc_error(char *buf, size_t len);
+
+/* Dense Qwen3.5 (4B/9B) packed Vulkan kernel dispatch helpers. */
+typedef struct {
+    uint64_t w, x, y;
+    uint32_t cols, rows, count, add;
+    uint64_t ids;
+} ds4_vk_q35_mat;
+typedef struct {
+    uint64_t x, w, y, z;
+    uint32_t width, pos, count;
+} ds4_vk_q35_op;
+typedef struct {
+    uint64_t x, state, a, b, y, snap, snap2;
+    uint32_t mode, tokens, hk, hv, dim, kernel, s1, s2;
+    float eps;
+} ds4_vk_q35_gdn;
+typedef struct {
+    uint64_t x, state, a, b, y, snap0, snap1, snap2;
+    uint32_t tokens;
+} ds4_vk_q35_scan;
+enum {
+    DS4_Q35_RMS = 0,
+    DS4_Q35_GATE = 1,
+    DS4_Q35_SWIGLU = 2,
+    DS4_Q35_QUERY = 3,
+    DS4_Q35_KEY = 4,
+    DS4_Q35_ATTN = 5,
+    DS4_Q35_ARGMAX = 6,
+    DS4_Q35_ARGMAX_FINAL = 7,
+    DS4_Q35_RMS_PAIR = 8,
+    DS4_Q35_CONV_SNAPSHOT = 9,
+    DS4_Q35_V_PACK = 10,
+    DS4_Q35_ARGMAX_GROUPS = 256,
+};
+unsigned ds4_vk_q35_init(void);
+unsigned ds4_vk_q35_default_batch(void);
+uint64_t ds4_vk_q35_address(ds4_gpu_tensor *t);
+void ds4_vk_q35_mat_dispatch(ds4_vk_q35_mat p, unsigned type, int no_barrier);
+bool ds4_vk_q35_swiglu_mat(ds4_vk_q35_mat p, unsigned type);
+void ds4_vk_q35_op_dispatch(unsigned mode, ds4_vk_q35_op p, unsigned groups, int no_barrier);
+void ds4_vk_q35_gdn_dispatch(ds4_vk_q35_gdn p, unsigned groups, unsigned tokens);
+void ds4_vk_q35_select(uint64_t scores, uint64_t partial, uint64_t result, unsigned vocab, uint64_t gather);
+void ds4_vk_q35_scan_dispatch(ds4_vk_q35_scan p);
+void ds4_vk_q35_attention(ds4_vk_q35_op p, uint64_t scores);
 #endif

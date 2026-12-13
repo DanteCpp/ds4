@@ -1182,8 +1182,22 @@ static const char *qwen4_35b_alias_suffix(const char *model) {
     return !strncmp(model, base, sizeof(base) - 1) ? model + sizeof(base) - 1 : NULL;
 }
 
+static const char *qwen35_alias_suffix(const char *model) {
+    static const char *const bases[] = {
+        "huihui-qwen3.5-9b", "huihui-qwen3.5-4b", "qwen3.5-9b", "qwen3.5-4b",
+    };
+    if (!model) return NULL;
+    if (!strncmp(model, "qwen/", 5)) model += 5;
+    for (size_t i = 0; i < sizeof(bases) / sizeof(bases[0]); i++) {
+        size_t len = strlen(bases[i]);
+        if (!strncmp(model, bases[i], len)) return model + len;
+    }
+    return NULL;
+}
+
 static bool model_alias_disables_thinking(const char *model) {
     const char *suffix = qwen4_35b_alias_suffix(model);
+    if (!suffix) suffix = qwen35_alias_suffix(model);
     if (suffix) return !strcmp(suffix, "-chat") || !strcmp(suffix, "-no-think") ||
                        !strcmp(suffix, "-nothink");
     return model &&
@@ -1204,6 +1218,7 @@ static bool model_alias_disables_thinking(const char *model) {
 
 static bool model_alias_enables_thinking(const char *model) {
     const char *suffix = qwen4_35b_alias_suffix(model);
+    if (!suffix) suffix = qwen35_alias_suffix(model);
     if (suffix) return !strcmp(suffix, "-reasoner");
     return model &&
            (!strcmp(model, "deepseek-reasoner") ||
@@ -1224,6 +1239,9 @@ static server_model_syntax server_model_syntax_for_engine(ds4_engine *engine) {
 
 static const char *server_model_id_from_engine(ds4_engine *engine) {
     if (ds4_engine_is_deepseek41(engine)) return "deepseek-v4.1-flash";
+    if (ds4_engine_is_qwen35(engine)) {
+        return ds4_engine_is_qwen35_9b(engine) ? "huihui-qwen3.5-9b" : "huihui-qwen3.5-4b";
+    }
     if (ds4_engine_is_qwen4(engine)) {
         if (ds4_engine_is_qwen4_35b(engine)) return "qwen4-35b-a3b";
         return "qwen3.8-flash-next";
@@ -1236,6 +1254,7 @@ static const char *server_model_id_from_engine(ds4_engine *engine) {
 
 static bool server_model_alias_known(const char *id) {
     const char *suffix = qwen4_35b_alias_suffix(id);
+    if (!suffix) suffix = qwen35_alias_suffix(id);
     if (suffix) return !*suffix || model_alias_disables_thinking(id) || model_alias_enables_thinking(id);
     return id &&
            (!strcmp(id, "deepseek-v4-flash") ||
@@ -15382,6 +15401,12 @@ static void *client_main(void *arg) {
         goto done;
     }
 
+    if (!strcmp(hr.method, "GET") && !strcmp(hr.path, "/health")) {
+        http_response(fd, s->enable_cors, 200, "application/json", "{\"status\":\"ok\"}\n");
+        http_request_free(&hr);
+        goto done;
+    }
+
     if (!strcmp(hr.method, "GET") && !strcmp(hr.path, "/v1/models")) {
         send_models(s, fd);
         http_request_free(&hr);
@@ -16044,7 +16069,9 @@ int main(int argc, char **argv) {
     s.batched_mode = cfg.batched_sessions > 0;
     s.qwen4_batch_mtp = (cfg.engine.backend == DS4_BACKEND_METAL ||
                         cfg.engine.backend == DS4_BACKEND_VULKAN) &&
-                       ds4_engine_is_qwen4(engine) && ds4_engine_mtp_draft_tokens(engine) > 1;
+                       ds4_engine_is_qwen4(engine) &&
+                       !ds4_engine_is_qwen35(engine) &&
+                       ds4_engine_mtp_draft_tokens(engine) > 1;
     s.mixed_prefill_quantum = cfg.mixed_prefill_quantum;
     s.last_prefill_slot = slot_count - 1;
     s.default_tokens = cfg.default_tokens;

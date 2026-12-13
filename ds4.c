@@ -551,6 +551,8 @@ typedef enum {
     DS4_VARIANT_QWEN4_EXP = 5,
     DS4_VARIANT_QWEN4_MINI = 6,
     DS4_VARIANT_QWEN4_35B = 7,
+    DS4_VARIANT_QWEN35_4B = 8,
+    DS4_VARIANT_QWEN35_9B = 9,
 } ds4_variant;
 
 typedef struct {
@@ -890,6 +892,54 @@ static const ds4_shape DS4_SHAPE_QWEN4_35B = {
     .rope_orig_ctx = 1048576,
 };
 
+/* Dense Qwen3.5 4B / 9B: 32 trunk layers (3 GDN + 1 gated GQA attention,
+ * repeating) with standard dense SwiGLU FFN and optional NextN MTP block. */
+static const ds4_shape DS4_SHAPE_QWEN35_4B = {
+    .name = "Qwen3.5 4B",
+    .family = DS4_MODEL_FAMILY_QWEN4_EXP,
+    .variant = DS4_VARIANT_QWEN35_4B,
+    .n_layer = 32,
+    .n_embd = 2560,
+    .n_vocab = 248320,
+    .n_head = 16,
+    .n_head_kv = 4,
+    .n_head_dim = 256,
+    .n_value_dim = 256,
+    .n_rot = 64,
+    .n_ff_dense = 9216,
+    .n_lin_k_head = 16,
+    .n_lin_v_head = 32,
+    .n_lin_head_dim = 128,
+    .n_lin_conv = 4,
+    .n_full_attn_interval = 4,
+    .rms_eps = 1.0e-6f,
+    .rope_freq_base = 10000000.0f,
+    .rope_orig_ctx = 262144,
+};
+
+static const ds4_shape DS4_SHAPE_QWEN35_9B = {
+    .name = "Qwen3.5 9B",
+    .family = DS4_MODEL_FAMILY_QWEN4_EXP,
+    .variant = DS4_VARIANT_QWEN35_9B,
+    .n_layer = 32,
+    .n_embd = 4096,
+    .n_vocab = 248320,
+    .n_head = 16,
+    .n_head_kv = 4,
+    .n_head_dim = 256,
+    .n_value_dim = 256,
+    .n_rot = 64,
+    .n_ff_dense = 12288,
+    .n_lin_k_head = 16,
+    .n_lin_v_head = 32,
+    .n_lin_head_dim = 128,
+    .n_lin_conv = 4,
+    .n_full_attn_interval = 4,
+    .rms_eps = 1.0e-6f,
+    .rope_freq_base = 10000000.0f,
+    .rope_orig_ctx = 262144,
+};
+
 /* Synthetic test model: same structure at toy widths, real tokenizer. */
 static const ds4_shape DS4_SHAPE_QWEN4_MINI = {
     .name = "Qwen3.8 Flash Next mini",
@@ -1060,6 +1110,11 @@ static bool ds4_glm53_layer_is_kda(uint32_t il) {
 
 static bool ds4_model_is_qwen4(void) {
     return DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_QWEN4_EXP;
+}
+
+static bool ds4_model_is_qwen35(void) {
+    return DS4_MODEL_VARIANT == DS4_VARIANT_QWEN35_4B ||
+           DS4_MODEL_VARIANT == DS4_VARIANT_QWEN35_9B;
 }
 
 /* Trunk layers repeat 3 GDN + 1 full attention; the MTP block is attention. */
@@ -7462,6 +7517,31 @@ static void config_validate_qwen4_model(const ds4_model *m) {
     }
 }
 
+static void config_validate_qwen35_model(const ds4_model *m) {
+    ds4_str pre = {0};
+    if (!model_get_string(m, "tokenizer.ggml.pre", &pre) || !ds4_streq(pre, "qwen35"))
+        ds4_die("Qwen3.5 GGUF requires tokenizer.ggml.pre = qwen35");
+    uint32_t width = required_u32(m, "qwen35.embedding_length");
+    if (width != 2560u && width != 4096u)
+        ds4_die("expected Qwen3.5 4B (embd=2560) or 9B (embd=4096)");
+    g_ds4_shape = width == 2560u ? DS4_SHAPE_QWEN35_4B : DS4_SHAPE_QWEN35_9B;
+    config_expect_u32("block_count", required_u32(m, "qwen35.block_count"), 32u);
+    config_expect_u32("feed_forward_length", required_u32(m, "qwen35.feed_forward_length"), g_ds4_shape.n_ff_dense);
+    config_expect_u32("attention.head_count", required_u32(m, "qwen35.attention.head_count"), 16u);
+    config_expect_u32("attention.head_count_kv", required_u32(m, "qwen35.attention.head_count_kv"), 4u);
+    config_expect_u32("attention.key_length", required_u32(m, "qwen35.attention.key_length"), 256u);
+    config_expect_u32("attention.value_length", required_u32(m, "qwen35.attention.value_length"), 256u);
+    config_expect_u32("ssm.conv_kernel", required_u32(m, "qwen35.ssm.conv_kernel"), 4u);
+    config_expect_u32("ssm.state_size", required_u32(m, "qwen35.ssm.state_size"), 128u);
+    config_expect_u32("ssm.group_count", required_u32(m, "qwen35.ssm.group_count"), 16u);
+    config_expect_u32("ssm.time_step_rank", required_u32(m, "qwen35.ssm.time_step_rank"), 32u);
+    config_expect_u32("ssm.inner_size", required_u32(m, "qwen35.ssm.inner_size"), 4096u);
+    config_expect_u32("full_attention_interval", required_u32(m, "qwen35.full_attention_interval"), 4u);
+    config_expect_u32("rope.dimension_count", required_u32(m, "qwen35.rope.dimension_count"), 64u);
+    config_expect_f32("rope.freq_base", required_f32(m, "qwen35.rope.freq_base"), 1.0e7f);
+    config_expect_f32("rms_eps", required_f32(m, "qwen35.attention.layer_norm_rms_epsilon"), 1.0e-6f);
+}
+
 static void config_validate_model(const ds4_model *m) {
     g_ds4_flash_vision_exp = false;
     ds4_str arch = {0};
@@ -7480,6 +7560,10 @@ static void config_validate_model(const ds4_model *m) {
         }
         if (ds4_streq(arch, "qwen4exp")) {
             config_validate_qwen4_model(m);
+            return;
+        }
+        if (ds4_streq(arch, "qwen35")) {
+            config_validate_qwen35_model(m);
             return;
         }
     }
@@ -40801,6 +40885,14 @@ ds4_context_memory ds4_context_memory_estimate_with_prefill_mode(
         bool        ssd_streaming) {
     ds4_context_memory m = {0};
     uint32_t ctx = ctx_size > 0 ? (uint32_t)ctx_size : 1u;
+    if (ds4_backend_uses_graph(backend) && ds4_model_is_qwen35()) {
+        m.prefill_cap = prefill_chunk ? prefill_chunk : 256u;
+        m.raw_cap = ctx;
+        m.raw_bytes = (uint64_t)ctx * 36u * 1024u;
+        m.scratch_bytes = (uint64_t)260u << 20;
+        m.total_bytes = m.raw_bytes + m.scratch_bytes;
+        return m;
+    }
     if (ds4_backend_uses_graph(backend) && ds4_model_is_qwen4())
         return qwen4_graph_memory_estimate(ctx, prefill_chunk);
 
@@ -44866,8 +44958,12 @@ typedef enum {
     DS4_VISION_QWEN4,
 } ds4_vision_kind;
 
+struct ds4_qwen35_engine;
+struct ds4_qwen35_session;
+
 struct ds4_engine {
     char *model_path;
+    struct ds4_qwen35_engine *qwen35;
     uint64_t ds41_session_bytes;
     uint64_t qwen4_session_bytes;
     ds4_model model;
@@ -63377,6 +63473,14 @@ ds4_context_memory ds4_context_memory_estimate_with_prefill_mode(
     (void)ssd_streaming;
     ds4_context_memory m = {0};
     uint32_t ctx = ctx_size > 0 ? (uint32_t)ctx_size : 1u;
+    if (ds4_backend_uses_graph(backend) && ds4_model_is_qwen35()) {
+        m.prefill_cap = prefill_chunk ? prefill_chunk : 256u;
+        m.raw_cap = ctx;
+        m.raw_bytes = (uint64_t)ctx * 36u * 1024u;
+        m.scratch_bytes = (uint64_t)260u << 20;
+        m.total_bytes = m.raw_bytes + m.scratch_bytes;
+        return m;
+    }
     if (ds4_backend_uses_graph(backend) && ds4_model_is_qwen4())
         return qwen4_graph_memory_estimate(ctx, prefill_chunk);
 
@@ -64102,6 +64206,7 @@ typedef struct {
 
 struct ds4_session {
     ds4_engine *engine;
+    struct ds4_qwen35_session *qwen35;
     ds4_dist_session *distributed;
     uint64_t tp_session_id;
     uint64_t glm_reserved_graph_bytes;
@@ -66127,6 +66232,9 @@ bool ds4_engine_mtp_exact_sampling(ds4_engine *e) {
 }
 
 int ds4_engine_mtp_draft_tokens(ds4_engine *e) {
+    if (e && ds4_model_is_qwen35()) {
+        return e->mtp_ready && e->backend != DS4_BACKEND_CPU ? e->mtp_draft_tokens : 0;
+    }
     if (e && ds4_model_is_qwen4()) {
         return e->glm_mtp && DS4_N_NEXTN_PREDICT != 0 && e->backend != DS4_BACKEND_CPU ? 2 : 0;
     }
@@ -66866,11 +66974,18 @@ static int qwen4_session_load_payload(ds4_session *s, FILE *fp, const uint32_t *
 }
 #endif
 
+#if defined(DS4_VULKAN_BUILD) && !defined(DS4_NO_GPU)
+#include "ds4_qwen35.inc"
+#endif
+
 int ds4_session_save_payload(ds4_session *s, FILE *fp, char *err, size_t errlen) {
     if (!s || !fp || !s->checkpoint_valid) {
         payload_set_err(err, errlen, "session has no valid checkpoint to save");
         return 1;
     }
+#if defined(DS4_VULKAN_BUILD) && !defined(DS4_NO_GPU)
+    if (s->qwen35) return ds4_qwen35_session_save_payload(s, fp, err, errlen);
+#endif
     if (s->distributed) {
         return ds4_dist_session_save_payload(s->distributed, s, fp, err, errlen);
     }
@@ -67222,6 +67337,9 @@ int ds4_session_load_payload(ds4_session *s, FILE *fp, uint64_t payload_bytes, c
         payload_set_err(err, errlen, "invalid session payload load");
         return 1;
     }
+#if defined(DS4_VULKAN_BUILD) && !defined(DS4_NO_GPU)
+    if (s->qwen35) return ds4_qwen35_session_load_payload(s, fp, payload_bytes, err, errlen);
+#endif
     if (s->distributed) {
         return ds4_dist_session_load_payload(s->distributed, s, fp, payload_bytes, err, errlen);
     }
@@ -68597,7 +68715,7 @@ static bool ds4_session_greedy_splitkv_replay_exact(
 
 int ds4_session_eval_argmax(ds4_session *s, int token, char *err, size_t errlen) {
     if (!s) return -1;
-    if (ds4_session_is_cpu(s) || ds4_session_is_glm(s) || ds4_session_is_ds41(s)) {
+    if (ds4_session_is_cpu(s) || ds4_session_is_glm(s) || ds4_session_is_ds41(s) || ds4_model_is_qwen35()) {
         if (ds4_session_eval(s, token, err, errlen) != 0) return -1;
         return ds4_session_argmax(s);
     }
@@ -69081,7 +69199,7 @@ int ds4_engine_generate_argmax(
                     ds4_backend_name(e->backend));
             return 1;
         }
-        if (e->multi_tier || DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_DEEPSEEK41) {
+        if (e->multi_tier || DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_DEEPSEEK41 || ds4_model_is_qwen35()) {
             ds4_session *s = NULL;
             char err[256] = {0};
             const double t_prefill0 = now_sec();
@@ -75189,7 +75307,7 @@ static int ds4_engine_open_internal(ds4_engine **out,
              (e->backend != DS4_BACKEND_METAL && e->backend != DS4_BACKEND_VULKAN))) ||
             opt->dspark ||
             (e->power_percent != 100 && e->backend != DS4_BACKEND_VULKAN) ||
-            (opt->mtp_path && opt->mtp_path[0])) {
+            (!ds4_model_is_qwen35() && opt->mtp_path && opt->mtp_path[0])) {
 #ifdef DS4_VULKAN_BUILD
             fprintf(stderr, "ds4: Qwen requires Metal, single-GPU CUDA/ROCm or Vulkan (or --cpu --first-token-test); "
                             "tensor parallelism, pipeline execution, SSD first-token tests/CUDA/ROCm streaming, DSpark, "
@@ -75342,6 +75460,26 @@ static int ds4_engine_open_internal(ds4_engine **out,
                     "ds4: expert profile/hotlist is Metal-only for now; ignoring for %s backend\n",
                     ds4_backend_name(e->backend));
         }
+    }
+    if (ds4_model_is_qwen35()) {
+        vocab_load(&e->vocab, &e->model);
+        if (e->vocab.n_vocab != (int)DS4_N_VOCAB) ds4_die("unexpected Qwen3.5 vocabulary size");
+        if (!opt->inspect_only) {
+#if defined(DS4_VULKAN_BUILD) && !defined(DS4_NO_GPU)
+            if (e->backend != DS4_BACKEND_VULKAN || !ds4_qwen35_engine_init(e, opt)) {
+                ds4_engine_close(e);
+                *out = NULL;
+                return 1;
+            }
+#else
+            fprintf(stderr, "ds4: dense Qwen3.5 requires a Vulkan build (make VULKAN=1)\n");
+            ds4_engine_close(e);
+            *out = NULL;
+            return 1;
+#endif
+        }
+        *out = e;
+        return 0;
     }
     weights_bind(&e->weights,
                  &e->model,
@@ -76659,8 +76797,26 @@ bool ds4_engine_is_qwen4_35b(ds4_engine *e) {
     return DS4_MODEL_VARIANT == DS4_VARIANT_QWEN4_35B;
 }
 
+bool ds4_engine_is_qwen35(ds4_engine *e) {
+    (void)e;
+    return ds4_model_is_qwen35();
+}
+
+bool ds4_engine_is_qwen35_9b(ds4_engine *e) {
+    (void)e;
+    return DS4_MODEL_VARIANT == DS4_VARIANT_QWEN35_9B;
+}
+
 void ds4_apply_qwen4_sampling_defaults(ds4_engine *e, ds4_think_mode mode,
                                        ds4_sampling_options *options) {
+    if (ds4_engine_is_qwen35(e)) {
+        const bool thinking = ds4_think_mode_enabled(mode);
+        if (!options->temperature_set) options->temperature = thinking ? 0.6f : 0.7f;
+        if (!options->top_p_set) options->top_p = thinking ? 0.95f : 0.8f;
+        if (!options->top_k_set) options->top_k = 20;
+        if (!options->min_p_set) options->min_p = 0.0f;
+        return;
+    }
     if (!ds4_engine_is_qwen4_35b(e)) return;
     const bool thinking = ds4_think_mode_enabled(mode);
     if (!options->temperature_set) options->temperature = thinking ? 1.0f : 0.7f;
@@ -77551,6 +77707,9 @@ void ds4_engine_close(ds4_engine *e) {
     if (e->vision_model.map) model_close(&e->vision_model);
     model_close(&e->model);
 #ifndef DS4_NO_GPU
+#ifdef DS4_VULKAN_BUILD
+    ds4_qwen35_engine_free(e);
+#endif
 #ifdef DS4_HAS_QWEN4_GPU
     qwen4_state_pool_free(e);
     if (e->qwen4_shared_workspace) {
@@ -77753,6 +77912,16 @@ int ds4_session_create(ds4_session **out, ds4_engine *e, int ctx_size) {
     ds4_session *s = xcalloc(1, sizeof(*s));
     s->engine = e;
     s->ctx_size = ctx_size;
+#if defined(DS4_VULKAN_BUILD) && !defined(DS4_NO_GPU)
+    if (e->qwen35) {
+        if (!ds4_qwen35_session_alloc(s, ctx_size)) {
+            free(s);
+            return 1;
+        }
+        *out = s;
+        return 0;
+    }
+#endif
 #ifdef DS4_HAS_DEEPSEEK41_GPU
     if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_DEEPSEEK41) {
         if (ctx_size > 1048576 ||
@@ -78270,6 +78439,9 @@ void ds4_session_free(ds4_session *s) {
     }
 #ifndef DS4_NO_GPU
     else {
+#ifdef DS4_VULKAN_BUILD
+        ds4_qwen35_session_free(s);
+#endif
 #ifdef DS4_HAS_DEEPSEEK41_GPU
         if (s->ds41_graph_ready) {
             s->engine->ds41_session_bytes -= s->ds41_graph.allocation_bytes;
@@ -80325,6 +80497,9 @@ static int ds4_session_sync_internal(ds4_session *s, const ds4_tokens *prompt, c
                                      err,
                                      errlen);
     }
+#if defined(DS4_VULKAN_BUILD) && !defined(DS4_NO_GPU)
+    if (s->qwen35) return ds4_qwen35_session_sync(s, prompt, err, errlen);
+#endif
 #ifdef DS4_HAS_QWEN4_GPU
     if (ds4_session_is_qwen4(s)) {
         ds4_engine *e = s->engine;
@@ -82615,6 +82790,12 @@ static int ds4_session_eval_internal(ds4_session *s, int token, bool probe_mtp,
                                      err,
                                      errlen);
     }
+#if defined(DS4_VULKAN_BUILD) && !defined(DS4_NO_GPU)
+    if (s->qwen35) {
+        (void)probe_mtp;
+        return ds4_qwen35_session_eval(s, token, err, errlen);
+    }
+#endif
     if (ds4_session_is_cpu(s)) {
         ds4_engine *e = s->engine;
         forward_token_raw_swa_cpu_decode_scratch(s->logits,
@@ -89981,6 +90162,13 @@ static int ds4_session_eval_speculative_argmax_impl(
         accepted[0] = first_token;
         return 1;
     }
+#if defined(DS4_VULKAN_BUILD) && !defined(DS4_NO_GPU)
+    if (s->qwen35) {
+        return ds4_qwen35_session_spec_cycle(
+            s, first_token, max_tokens, eos_token, ignore_eos, think_mode,
+            0.0f, 0, 1.0f, 0.0f, NULL, accepted, accepted_cap, err, errlen);
+    }
+#endif
     if (ds4_session_is_qwen4(s)) {
         (void)max_tokens;
         (void)eos_token;
@@ -90860,6 +91048,13 @@ int ds4_session_eval_speculative(ds4_session *s, int first_token,
         accepted[0] = first_token;
         return 1;
     }
+#if defined(DS4_VULKAN_BUILD) && !defined(DS4_NO_GPU)
+    if (s->qwen35) {
+        return ds4_qwen35_session_spec_cycle(
+            s, first_token, max_tokens, eos_token, false, DS4_THINK_HIGH,
+            temperature, top_k, top_p, min_p, rng, accepted, accepted_cap, err, errlen);
+    }
+#endif
     if (ds4_session_is_qwen4(s)) {
 #ifdef DS4_HAS_QWEN4_GPU
         if (s->engine->glm_mtp && DS4_N_NEXTN_PREDICT != 0 && s->qwen4_graph_ready) {
@@ -90995,6 +91190,9 @@ void ds4_session_invalidate(ds4_session *s) {
     s->checkpoint_image_count = 0;
     ds4_session_dspark_capture_invalidate(s);
 #ifndef DS4_NO_GPU
+#ifdef DS4_VULKAN_BUILD
+    ds4_qwen35_session_invalidate(s);
+#endif
 #ifdef DS4_HAS_DEEPSEEK41_GPU
     if (s->ds41_graph_ready) ds41_graph_reset(&s->ds41_graph);
 #endif
@@ -91153,6 +91351,12 @@ void ds4_session_rewind(ds4_session *s, int pos) {
     }
     bool state_ok = false;
 #ifndef DS4_NO_GPU
+#ifdef DS4_VULKAN_BUILD
+    if (s->qwen35) {
+        ds4_qwen35_session_invalidate(s);
+        state_ok = false;
+    } else
+#endif
 #ifdef DS4_HAS_QWEN4_GPU
     if (s->checkpoint_valid && ds4_session_is_qwen4(s)) {
         /* a verify snapshot can restore the verified block's start (the
