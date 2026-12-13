@@ -8,7 +8,7 @@
 layout(local_size_x_id=1) in;
 layout(buffer_reference,std430,buffer_reference_align=4) buffer F { float v[]; };
 layout(push_constant) uniform Args {
-    uint64_t x,state,a,b,out_data;
+    uint64_t x,state,a,b,out_data,snap;
     uint tokens;
 } p;
 void main(){
@@ -29,6 +29,9 @@ void main(){
             s[j]+=d*F(p.x).v[off+2048+j*wave];
             o+=s[j]*F(p.x).v[off+j*wave];
         }
+        // The second row is speculative. Keep the state after the real token.
+        if(t==0 && p.snap!=0ul)
+            for(uint j=0;j<128/wave;j++) F(p.snap).v[row*128+lane+j*wave]=s[j];
         o=subgroupAdd(o);
         if(lane==0) F(p.out_data).v[t*4096+row]=o;
     }

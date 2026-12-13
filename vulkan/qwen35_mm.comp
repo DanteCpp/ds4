@@ -80,15 +80,25 @@ void main() {
     for(uint i=lane;i<p.cols/8;i+=gl_SubgroupSize) {
         uint g=(i>>3)&3, k=(i>>5)*64+16*g+(i&7);
         vec4 a,b;
-        unpack8(p.weights+uint64_t(source*blocks+(i>>5))*stride,g,i&7,a,b);
+        uint delta=8;
+        if(TYPE==8) {
+            // NextN embedding/hidden projection uses 32-element Q8_0 blocks.
+            uint64_t ptr=p.weights+uint64_t(source*(p.cols/32)+(i>>2))*34ul;
+            float d=halfAt(Bytes(ptr),0);
+            Packed data=Packed(ptr+2ul+8ul*(i&3));
+            a=vec4(ivec4(uvec4(data.b[0])^128u)-128)*d;
+            b=vec4(ivec4(uvec4(data.b[1])^128u)-128)*d;
+            k=2*i;
+            delta=1;
+        } else unpack8(p.weights+uint64_t(source*blocks+(i>>5))*stride,g,i&7,a,b);
         if(p.input_data==0ul) {
             V(p.result).v[row*(p.cols/4)+k]=a;
-            V(p.result).v[row*(p.cols/4)+k+8]=b;
+            V(p.result).v[row*(p.cols/4)+k+delta]=b;
         } else {
             for(uint j=0;j<TILE;j++) {
                 if(t+j>=p.count) break;
                 uint x=(t+j)*(p.cols/4)+k;
-                sums[j]+=dot(a,V(p.input_data).v[x])+dot(b,V(p.input_data).v[x+8]);
+                sums[j]+=dot(a,V(p.input_data).v[x])+dot(b,V(p.input_data).v[x+delta]);
             }
         }
     }

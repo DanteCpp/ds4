@@ -27,7 +27,7 @@ static void launch(const char *shader, const void *pc, uint32_t bytes, unsigned 
 }
 
 void q35_mat(Mat p, unsigned type) {
-    unsigned tile = p.count >= 4 ? 8 : 1;
+    unsigned tile = p.count >= 4 ? 8 : p.count;
     uint32_t spec[] = {type, g_vk.subgroup.subgroupSize, tile};
     launch("qwen35_mm", &p, sizeof p, p.rows > 65535 ? 65535 : p.rows, (p.count + tile - 1) / tile,
            (p.rows + 65534) / 65535, spec);
@@ -44,7 +44,12 @@ void q35_scan(Scan p) {
     launch("qwen35_scan", &p, sizeof p, 128, 32, 1, spec);
 }
 
-void q35_greedy(addr scores, addr partial, addr result, unsigned vocab) {
-    q35_op(ARGMAX, (Op){scores, 0, partial, 0, vocab, 0, 1}, ARGMAX_GROUPS);
-    q35_op(ARGMAX_FINAL, (Op){scores, partial, result, 0, vocab, ARGMAX_GROUPS, 1}, 1);
+void q35_select(addr scores, addr partial, addr result, unsigned vocab, addr gather) {
+    // Every first-pass workgroup needs at least one valid logit. An empty
+    // group's sentinel would be indistinguishable from a nonfinite score.
+    unsigned wave = g_vk.subgroup.subgroupSize;
+    unsigned groups = (vocab + wave - 1) / wave;
+    if (groups > ARGMAX_GROUPS) groups = ARGMAX_GROUPS;
+    q35_op(ARGMAX, (Op){scores, 0, partial, 0, vocab, 0, 1}, groups);
+    q35_op(ARGMAX_FINAL, (Op){scores, partial, result, gather, vocab, groups, 1}, 1);
 }

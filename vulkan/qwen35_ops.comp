@@ -17,7 +17,7 @@ void main() {
     uint h=gl_WorkGroupID.x, t=gl_WorkGroupID.y;
     uint lane=gl_SubgroupInvocationID, wave=gl_SubgroupSize;
     F x=F(p.x), w=F(p.w), y=F(p.y), z=F(p.z);
-    if(OP==0 || OP==1) {
+    if(OP==0 || OP==1 || OP==8) {
         // Per-token RMSNorm or per-head Gated DeltaNet output norm + SiLU.
         uint base=(t*gl_NumWorkGroups.x+h)*p.width;
         float ss=0;
@@ -26,7 +26,8 @@ void main() {
         for(uint i=lane;i<p.width;i+=wave) {
             float v=x.v[base+i]*inv*w.v[i];
             if (OP==1) { float g=z.v[base+i]; v*=g*sigmoid(g); }
-            y.v[base+i]=v;
+            // RMS_PAIR writes one half of each concatenated embedding/hidden row.
+            y.v[(OP==8 ? 2*base : base)+i]=v;
         }
     } else if(OP==2) {
         uint i=t*p.width+h*wave+lane;
@@ -66,6 +67,11 @@ void main() {
             uint i=lane+j*wave;
             y.v[(t*16+h)*256+i]=acc[j]/sum*sigmoid(x.v[q+256+i]);
         }
+    } else if(OP==9) {
+        uint i=h*wave+lane;
+        y.v[i]=w.v[p.width+i];
+        y.v[p.width+i]=w.v[2*p.width+i];
+        y.v[2*p.width+i]=x.v[i];
     } else if(OP==6 || OP==7) {
         // Reduce the vocabulary, then the winning IDs. Keep the lowest ID
         // on a tie. Propagate any nonfinite score through the width sentinel.
@@ -86,6 +92,9 @@ void main() {
         float top=subgroupMax(best);
         uint token=subgroupMin(best==top ? winner : p.width);
         bad=subgroupOr(bad);
-        if(lane==0) Tokens(p.y).id[h]=bad!=0 ? p.width : token;
+        if(lane==0) {
+            Tokens(p.y).id[h]=bad!=0 ? p.width : token;
+            if(p.z!=0ul) Tokens(p.z).id[0]=bad!=0 ? 0 : token;
+        }
     }
 }

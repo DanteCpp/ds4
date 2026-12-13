@@ -31,8 +31,9 @@ repositories are listed below with SHA-256 digests.
 ```
 
 Use `--stdin` to keep the model loaded for multiple requests. It reads one
-prompt per line, loads weights on the first request and resets the KV cache,
-convolution history and recurrent state on the GPU before each prompt. It
+prompt per line and loads weights on the first request. The runner clears
+convolution history and recurrent state before each prompt. It resets the
+attention position and overwrites KV rows before use. It
 keeps compiled pipelines until EOF. Responses may contain line breaks.
 
 Generation is greedy. The default prompt batch is 32 tokens, the context is
@@ -77,12 +78,52 @@ usage at a bandwidth cost. The memory-mapped model still uses the OS page
 cache. If it cannot stay in RAM, each generated token may require a full
 model read from storage.
 
+## Optional one-token MTP
+
+The two Huihui files above have 32 trunk blocks and no NextN predictor. The
+optional predictor comes from Unsloth's Qwen3.5 [4B](https://huggingface.co/unsloth/Qwen3.5-4B-MTP-GGUF)
+or [9B](https://huggingface.co/unsloth/Qwen3.5-9B-MTP-GGUF) Q4_K_M release.
+The helper uses Python 3 and curl to read just the 15 predictor tensors from
+pinned revisions. It checks SHA-256 before creating the output. Use the same
+size as the target model and a new path for the file.
+
+```sh
+python3 qwen35/fetch_mtp.py 4 mtp4.gguf
+./ds4-qwen35 -m "$MODEL" --mtp mtp4.gguf -p 'Write an insertion sort in Python.' -n 128
+./qwen35/check.sh "$MODEL" mtp4.gguf
+```
+
+This is an experimental combination of different checkpoints. The predictor
+uses the resident target embedding and output matrices. It pairs each target
+hidden state with the following token and maintains a separate attention cache
+from prefill onward. A single GPU submission drafts one token and verifies it
+along with the known token. Both target outputs share one read of the packed
+weights. The target evaluates the full vocabulary. Only a match with its
+greedy choice can advance the state by two tokens. On rejection the runner
+swaps in the GPU snapshots of the convolution and Gated DeltaNet state and
+rewinds the KV position.
+
+The draft initially scores 98,304 vocabulary rows. Two generated IDs outside
+that range in the last 32 outputs switch it to the full vocabulary until
+the condition clears. To fix the draft size, set `--mtp-rows` between 1 and
+248,320. This option only affects guesses. The counters report accepted
+guesses over attempted guesses. Unpredictable output can make MTP slower.
+MTP requires resident weights. Budget about 77.4 MiB (4B) or 160 MiB (9B)
+for the predictor and another 60 MiB plus 8 KiB per context token for
+snapshots, scratch and predictor KV.
+
+On the Vega 8 test machine the default RADV device-local heap was 5.34 GiB.
+For 9B with MTP, set `radv_enable_unified_heap_on_apu=true` in the process
+environment before creating the Vulkan device. This [Mesa RADV option](https://docs.mesa3d.org/drivers/radv.html)
+allows the integrated GPU to use a unified heap. Check available system
+memory before starting a large model.
+
 ## Container
 
 ```sh
-docker build --platform linux/amd64 -t ds4-qwen35:vega-resident -f qwen35/Dockerfile .
+docker build --platform linux/amd64 -t ds4-qwen35:vega-nextn -f qwen35/Dockerfile .
 docker run --rm --network none --device "$RENDER" --group-add "$(stat -c %g "$RENDER")" \
-    -v "$MODEL:/model.gguf:ro" ds4-qwen35:vega-resident \
+    -v "$MODEL:/model.gguf:ro" ds4-qwen35:vega-nextn \
     -m /model.gguf -p 'What is the capital of France?'
 ```
 
@@ -96,12 +137,13 @@ make VULKAN=1 test-qwen35
 ./qwen35/check.sh "$MODEL"
 ```
 
-The first command compares the three packed matrix types to independent CPU
+The first command compares Q4_K, Q5_K, Q6_K and Q8_0 with independent CPU
 dot products for single-token and batched prompts. It tests indexed embedding
 reads, greedy selection, ties and invalid logits.
 The second requires enough memory for resident mode. It compares all logits
 across resident, repeated, single-token prefill and streamed runs on the same GPU, checks
-the context guard and asks a factual question. GPU and driver combinations
+the context guard and asks a factual question. Passing a second predictor file
+also checks speculative decoding and forced rejections. GPU and driver combinations
 can round differently. These are smoke and consistency checks, not a quality
 benchmark. The first prompt timing includes first-use shader compilation. Timings exclude
 model loading and state reset.

@@ -19,6 +19,30 @@ for mode in incremental streamed; do
     cmp "$work/resident.txt" "$work/$mode.txt"
     cmp "$work/resident" "$work/$mode"
 done
+if [[ -n ${2:-} ]]; then
+    # Cover pair acceptance, forced rejection and the odd final token.
+    run mtp --mtp "$2"
+    run rollback --batch 1 --mtp "$2" --mtp-rows 1
+    for mode in mtp rollback; do
+        cmp "$work/resident.txt" "$work/$mode.txt"
+        cmp "$work/resident" "$work/$mode"
+    done
+    # Multi-batch prefill, mixed acceptance, then a different prompt on
+    # the same state allocation. All target distributions must match.
+    printf '%s\n' 'Explain why B-trees reduce disk reads. Include a numerical example.' \
+        'What is the capital of Italy? Reply with one word.' > "$work/prompts"
+    compare_lines() {
+        local tag=$1
+        shift
+        "$runner" -m "$file" --stdin -n 33 --batch 13 --logits "$work/$tag" "$@" \
+            < "$work/prompts" > "$work/$tag.txt"
+    }
+    compare_lines plain
+    compare_lines speculative --mtp "$2"
+    cmp "$work/plain" "$work/speculative"
+    cmp "$work/plain.txt" "$work/speculative.txt"
+    echo "MTP verification and rollback logits match."
+fi
 # A second request in one process must see no state from the first.
 printf '%s\n' "$prompt" "$prompt" | "$runner" -m "$file" --stdin -n 16 --logits "$work/warm" > "$work/warm.txt"
 cat "$work/resident" "$work/resident" | cmp - "$work/warm"
