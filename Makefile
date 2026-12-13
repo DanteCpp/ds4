@@ -1788,7 +1788,12 @@ qwen35/runner.o: qwen35/runner.c qwen35/backend.h ds4.c $(wildcard ds4*.h ds4*.i
 	$(CC) $(Q35_FLAGS) -DDS4_NO_GPU -c -o $@ $<
 qwen35/backend.o: qwen35/backend.c qwen35/backend.h ds4_vulkan.c $(wildcard ds4*.h) vulkan/iq2_tables.h
 	$(CC) $(Q35_FLAGS) -DDS4_VULKAN_BUILD -c -o $@ $<
-ds4-qwen35: qwen35/runner.o qwen35/backend.o | vulkan/qwen35_mm.spv vulkan/qwen35_ops.spv vulkan/qwen35_scan.spv vulkan/qwen_gdn.spv
+vulkan/qwen35_scan64.spv: vulkan/qwen35_scan.comp
+	$(GLSLC) --target-env=vulkan1.3 -O -DVEGA $< -o $@
+vulkan/qwen35_mixed.spv: vulkan/qwen35_gemm.comp vulkan/qwen35_quant.glsl
+	$(GLSLC) --target-env=vulkan1.3 -O -DMIXED $< -o $@
+vulkan/qwen35_mm.spv vulkan/qwen35_gemm.spv: vulkan/qwen35_quant.glsl
+ds4-qwen35: qwen35/runner.o qwen35/backend.o | vulkan/qwen35_scan64.spv vulkan/qwen35_mixed.spv vulkan/qwen35_attention.spv vulkan/qwen35_gemm.spv vulkan/qwen35_mm.spv vulkan/qwen35_ops.spv vulkan/qwen35_scan.spv vulkan/qwen_gdn.spv
 	$(CC) -Wl,--gc-sections -o $@ $^ -lvulkan -lm -pthread
 .PHONY: test-qwen35
 test-qwen35: ds4-qwen35

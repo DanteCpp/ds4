@@ -3,37 +3,49 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
-// Each wave keeps one recurrent row in registers over the prompt tile.
-// A Vega wave owns two coordinates per lane, a 32-wide wave owns four.
+#extension GL_EXT_control_flow_attributes : require
+// Several rows share the same query, key, gate and decay. The eight-row
+// Vega path keeps two coordinates per lane per row across the entire batch.
 layout(local_size_x_id=1) in;
+#ifdef VEGA
+#define ROWS 8
+#define WAVE 64
+#else
+#define ROWS 1
+#define WAVE 32
+#endif
 layout(buffer_reference,std430,buffer_reference_align=4) buffer F { float v[]; };
 layout(push_constant) uniform Args {
     uint64_t x,state,a,b,out_data,snap;
     uint tokens;
 } p;
 void main(){
-    uint h=gl_WorkGroupID.y, row=128*h+gl_WorkGroupID.x;
-    uint lane=gl_SubgroupInvocationID, wave=gl_SubgroupSize;
-    float s[4];
-    for(uint j=0;j<128/wave;j++) s[j]=F(p.state).v[row*128+lane+j*wave];
+    uint h=gl_WorkGroupID.y, row=128*h+gl_WorkGroupID.x*ROWS;
+    uint lane=gl_SubgroupInvocationID;
+    float s[ROWS][128/WAVE];
+    [[unroll]] for(uint r=0;r<ROWS;r++)
+        for(uint j=0;j<128/WAVE;j++) s[r][j]=F(p.state).v[(row+r)*128+lane+j*WAVE];
     for(uint t=0;t<p.tokens;t++){
-        float g=F(p.a).v[t*32+h], pred=0;
+        float g=F(p.a).v[t*32+h], b=F(p.b).v[t*32+h];
         uint off=t*8192+(h%16)*128+lane;
-        for(uint j=0;j<128/wave;j++){
-            s[j]*=g;
-            pred+=s[j]*F(p.x).v[off+2048+j*wave];
+        [[unroll]] for(uint r=0;r<ROWS;r++){
+            float pred=0;
+            for(uint j=0;j<128/WAVE;j++){
+                s[r][j]*=g;
+                pred+=s[r][j]*F(p.x).v[off+2048+j*WAVE];
+            }
+            float d=(F(p.x).v[t*8192+4096+row+r]-subgroupAdd(pred))*b;
+            float o=0;
+            for(uint j=0;j<128/WAVE;j++){
+                s[r][j]+=d*F(p.x).v[off+2048+j*WAVE];
+                o+=s[r][j]*F(p.x).v[off+j*WAVE];
+            }
+            if(t==0 && p.snap!=0ul)
+                for(uint j=0;j<128/WAVE;j++) F(p.snap).v[(row+r)*128+lane+j*WAVE]=s[r][j];
+            o=subgroupAdd(o);
+            if(lane==0) F(p.out_data).v[t*4096+row+r]=o;
         }
-        float d=(F(p.x).v[t*8192+4096+row]-subgroupAdd(pred))*F(p.b).v[t*32+h];
-        float o=0;
-        for(uint j=0;j<128/wave;j++){
-            s[j]+=d*F(p.x).v[off+2048+j*wave];
-            o+=s[j]*F(p.x).v[off+j*wave];
-        }
-        // The second row is speculative. Keep the state after the real token.
-        if(t==0 && p.snap!=0ul)
-            for(uint j=0;j<128/wave;j++) F(p.snap).v[row*128+lane+j*wave]=s[j];
-        o=subgroupAdd(o);
-        if(lane==0) F(p.out_data).v[t*4096+row]=o;
     }
-    for(uint j=0;j<128/wave;j++) F(p.state).v[row*128+lane+j*wave]=s[j];
+    [[unroll]] for(uint r=0;r<ROWS;r++)
+        for(uint j=0;j<128/WAVE;j++) F(p.state).v[(row+r)*128+lane+j*WAVE]=s[r][j];
 }

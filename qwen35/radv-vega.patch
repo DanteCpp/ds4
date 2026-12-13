@@ -1,0 +1,104 @@
+diff --git a/src/amd/vulkan/radv_debug.h b/src/amd/vulkan/radv_debug.h
+index c145827..50953f1 100644
+--- a/src/amd/vulkan/radv_debug.h
++++ b/src/amd/vulkan/radv_debug.h
+@@ -93,6 +93,7 @@ enum {
+    RADV_PERFTEST_NIR_CACHE = 1u << 14,
+    RADV_PERFTEST_RT_WAVE_32 = 1u << 15,
+    RADV_PERFTEST_VIDEO_ENCODE = 1u << 16,
++   RADV_PERFTEST_VEGA_COMPUTE = 1u << 17,
+ };
+
+ enum {
+diff --git a/src/amd/vulkan/radv_instance.c b/src/amd/vulkan/radv_instance.c
+index eea1680..d00902b 100644
+--- a/src/amd/vulkan/radv_instance.c
++++ b/src/amd/vulkan/radv_instance.c
+@@ -115,6 +115,7 @@ static const struct debug_control radv_perftest_options[] = {{"localbos", RADV_P
+                                                              {"nircache", RADV_PERFTEST_NIR_CACHE},
+                                                              {"rtwave32", RADV_PERFTEST_RT_WAVE_32},
+                                                              {"video_encode", RADV_PERFTEST_VIDEO_ENCODE},
++                                                             {"vega_compute", RADV_PERFTEST_VEGA_COMPUTE},
+                                                              {NULL, 0}};
+
+ static const struct debug_control radv_trap_excp_options[] = {
+diff --git a/src/amd/vulkan/radv_physical_device.c b/src/amd/vulkan/radv_physical_device.c
+index 0c8e51d..87606f2 100644
+--- a/src/amd/vulkan/radv_physical_device.c
++++ b/src/amd/vulkan/radv_physical_device.c
+@@ -147,6 +147,13 @@ parse_hex(char *out, const char *in, unsigned length)
+    }
+ }
+
++bool
++radv_vega_compute(const struct radv_physical_device *pdev)
++{
++   return pdev->info.gfx_level == GFX9 && !pdev->info.has_dedicated_vram &&
++          (radv_physical_device_instance(pdev)->perftest_flags & RADV_PERFTEST_VEGA_COMPUTE);
++}
++
+ static void
+ radv_physical_device_init_cache_key(struct radv_physical_device *pdev)
+ {
+@@ -163,6 +170,7 @@ radv_physical_device_init_cache_key(struct radv_physical_device *pdev)
+    key->disable_shrink_image_store = instance->drirc.disable_shrink_image_store;
+    key->disable_sinking_load_input_fs = instance->drirc.disable_sinking_load_input_fs;
+    key->emulate_rt = !!(instance->perftest_flags & RADV_PERFTEST_EMULATE_RT);
++   key->vega_compute = radv_vega_compute(pdev);
+    key->ge_wave32 = pdev->ge_wave_size == 32;
+    key->invariant_geom = !!(instance->debug_flags & RADV_DEBUG_INVARIANT_GEOM);
+    key->no_fmask = !!(instance->debug_flags & RADV_DEBUG_NO_FMASK);
+@@ -312,7 +320,7 @@ radv_physical_device_init_mem_types(struct radv_physical_device *pdev)
+    if (!pdev->info.has_dedicated_vram) {
+       const uint64_t total_size = gtt_size + visible_vram_size;
+
+-      if (instance->drirc.enable_unified_heap_on_apu) {
++      if (instance->drirc.enable_unified_heap_on_apu || radv_vega_compute(pdev)) {
+          /* Some applications seem better when the driver exposes only one heap of VRAM on APUs. */
+          visible_vram_size = total_size;
+          gtt_size = 0;
+@@ -2560,7 +2568,7 @@ radv_get_memory_budget_properties(VkPhysicalDevice physicalDevice,
+     * in presence of shared buffers).
+     */
+    if (!pdev->info.has_dedicated_vram) {
+-      if (instance->drirc.enable_unified_heap_on_apu) {
++      if (instance->drirc.enable_unified_heap_on_apu || radv_vega_compute(pdev)) {
+          /* When the heaps are unified, only the visible VRAM heap is exposed on APUs. */
+          assert(pdev->heaps == RADV_HEAP_VRAM_VIS);
+          assert(pdev->memory_properties.memoryHeaps[0].flags == VK_MEMORY_HEAP_DEVICE_LOCAL_BIT);
+diff --git a/src/amd/vulkan/radv_physical_device.h b/src/amd/vulkan/radv_physical_device.h
+index be62073..473ff2e 100644
+--- a/src/amd/vulkan/radv_physical_device.h
++++ b/src/amd/vulkan/radv_physical_device.h
+@@ -47,6 +47,7 @@ struct radv_physical_device_cache_key {
+    uint32_t disable_shrink_image_store : 1;
+    uint32_t disable_sinking_load_input_fs : 1;
+    uint32_t emulate_rt : 1;
++   uint32_t vega_compute : 1;
+    uint32_t ge_wave32 : 1;
+    uint32_t invariant_geom : 1;
+    uint32_t no_fmask : 1;
+@@ -255,6 +256,7 @@ radv_use_llvm_for_stage(const struct radv_physical_device *pdev, UNUSED gl_shade
+
+ bool radv_enable_rt(const struct radv_physical_device *pdev);
+
++bool radv_vega_compute(const struct radv_physical_device *pdev);
+ bool radv_emulate_rt(const struct radv_physical_device *pdev);
+
+ uint32_t radv_find_memory_index(const struct radv_physical_device *pdev, VkMemoryPropertyFlags flags);
+diff --git a/src/amd/vulkan/radv_shader.c b/src/amd/vulkan/radv_shader.c
+index 00fb3a5..bd40031 100644
+--- a/src/amd/vulkan/radv_shader.c
++++ b/src/amd/vulkan/radv_shader.c
+@@ -60,6 +60,11 @@ get_nir_options_for_stage(struct radv_physical_device *pdev, gl_shader_stage sta
+    options->lower_ffma16 = split_fma || pdev->info.gfx_level < GFX9;
+    options->lower_ffma32 = split_fma || pdev->info.gfx_level < GFX10_3;
+    options->lower_ffma64 = split_fma;
++   if (stage == MESA_SHADER_COMPUTE && radv_vega_compute(pdev)) {
++      /* Preserve FP32 FMA and allow contraction where permitted by the shader. */
++      options->lower_ffma32 = false;
++      options->fuse_ffma32 = true;
++   }
+    options->max_unroll_iterations = 32;
+    options->max_unroll_iterations_aggressive = 128;
+    options->lower_doubles_options = nir_lower_drcp | nir_lower_dsqrt | nir_lower_drsq | nir_lower_ddiv;

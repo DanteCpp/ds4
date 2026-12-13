@@ -1,0 +1,142 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Four queries share a KV head. Tile 16 tokens (64 queries) against
+// 64 keys, then reuse the same tile shape for probabilities times V.
+layout(local_size_x_id=1) in;
+layout(constant_id=0) const uint PASS=0;
+layout(buffer_reference,std430,buffer_reference_align=4) buffer F { float v[]; };
+layout(buffer_reference,std430,buffer_reference_align=16) buffer V { vec4 v[]; };
+layout(push_constant) uniform Args {
+    uint64_t q,k,v,out_data,scores;
+    uint pos,count,stride;
+} p;
+
+shared float A[16][65];
+shared float B[16][65];
+
+void normalize(uint row) {
+    uint base=row*p.stride, end=p.pos+row/16+1;
+    uint lane=gl_SubgroupInvocationID;
+    F s=F(p.scores);
+    float m=-3.4e38;
+    for(uint i=lane;i<end;i+=64) m=max(m,s.v[base+i]);
+    m=subgroupMax(m);
+    float sum=0;
+    for(uint i=lane;i<end;i+=64) {
+        float e=exp(s.v[base+i]-m);
+        s.v[base+i]=e;
+        sum+=e;
+    }
+    float inv=1.0/subgroupAdd(sum);
+    for(uint i=lane;i<((end+15)&~15u);i+=64)
+        s.v[base+i]=i<end ? s.v[base+i]*inv : 0.0;
+}
+
+// Each wave reads a 64-token KV block once for the four query heads
+// that share it. Save unnormalized numerators, maxima and denominators.
+void splitKV() {
+    uint lane=gl_SubgroupInvocationID, block=gl_WorkGroupID.x;
+    uint t=gl_WorkGroupID.y, g=gl_WorkGroupID.z, row=t*16+g*4;
+    uint end=min((block+1)*64,p.pos+t+1);
+    if(block*64>=end) return;
+    vec4 q[4], acc[4];
+    float m[4], sum[4];
+    [[unroll]] for(int i=0;i<4;i++) {
+        q[i]=V(p.q).v[(row+i)*128+lane];
+        m[i]=-3.4e38;
+        sum[i]=0;
+        acc[i]=vec4(0);
+    }
+    for(uint k=block*64;k<end;k++) {
+        uint off=(k*4+g)*64+lane;
+        vec4 key=V(p.k).v[off], value=V(p.v).v[off];
+        [[unroll]] for(int i=0;i<4;i++) {
+            float s=subgroupAdd(dot(q[i],key))*(1.0/16.0);
+            float next=max(m[i],s), a=exp(m[i]-next), b=exp(s-next);
+            acc[i]=a*acc[i]+b*value;
+            sum[i]=a*sum[i]+b;
+            m[i]=next;
+        }
+    }
+    [[unroll]] for(int i=0;i<4;i++) {
+        uint off=((row+i)*(p.stride/64)+block)*65;
+        V(p.scores).v[off+lane]=acc[i];
+        if(lane==0) V(p.scores).v[off+64]=vec4(m[i],sum[i],0,0);
+    }
+}
+
+void mergeKV() {
+    uint lane=gl_SubgroupInvocationID, row=gl_WorkGroupID.x;
+    uint off=row*(p.stride/64)*65;
+    vec4 acc=V(p.scores).v[off+lane];
+    vec2 stats=V(p.scores).v[off+64].xy;
+    for(uint i=1;i<=(p.pos+row/16)/64;i++) {
+        off+=65;
+        vec2 s=V(p.scores).v[off+64].xy;
+        float next=max(stats.x,s.x), a=exp(stats.x-next), b=exp(s.x-next);
+        acc=a*acc+b*V(p.scores).v[off+lane];
+        stats=vec2(next,a*stats.y+b*s.y);
+    }
+    vec4 gate=V(p.q).v[row*128+64+lane];
+    V(p.out_data).v[row*64+lane]=acc/stats.y*(1.0/(1.0+exp(-gate)));
+}
+
+void main() {
+    if(PASS==3) { splitKV(); return; }
+    if(PASS==4) { mergeKV(); return; }
+    if(PASS==1) {
+        normalize(gl_WorkGroupID.x);
+        return;
+    }
+    uint base=64*gl_WorkGroupID.x, start=16*gl_WorkGroupID.y, group=gl_WorkGroupID.z;
+    uint end=p.pos+min(start+16,p.count);
+    if(PASS==0 && base>=end) return;
+    uint tid=gl_LocalInvocationIndex, x=tid%16, y=tid/16;
+    uint row=(start+tid/16)*16+group*4+(tid/4)%4;
+    uint col=base+tid/4;
+    uint size=PASS==0 ? 256 : (end+15)&~15u;
+    float acc[4][4];
+    [[unroll]] for(int i=0;i<4;i++)
+        [[unroll]] for(int j=0;j<4;j++) acc[i][j]=0.0;
+    for(uint k=0;k<size;k+=16) {
+        vec4 a=vec4(0),b=vec4(0);
+        if(row<p.count*16) {
+            if(PASS==0) a=V(p.q).v[row*128+k/4+tid%4];
+            else if(k<p.pos+row/16+1) a=V(p.scores).v[row*(p.stride/4)+k/4+tid%4];
+        }
+        if(PASS==0) {
+            if(col<end) b=V(p.k).v[(col*4+group)*64+k/4+tid%4];
+        } else if(k+y<end) {
+            b=V(p.v).v[((k+y)*4+group)*64+base/4+x];
+        }
+        barrier();
+        for(uint i=0;i<4;i++) {
+            A[4*(tid%4)+i][tid/4]=a[i];
+            if(PASS==0) B[4*(tid%4)+i][tid/4]=b[i];
+            else B[y][4*x+i]=b[i];
+        }
+        barrier();
+        [[unroll]] for(int h=0;h<16;h++)
+            [[unroll]] for(int i=0;i<4;i++)
+                [[unroll]] for(int j=0;j<4;j++)
+                    acc[i][j]+=A[h][y+16*i]*B[h][x+16*j];
+    }
+    [[unroll]] for(uint i=0;i<4;i++) {
+        uint dst=(start+y/4+4*i)*16+group*4+y%4;
+        if(dst>=p.count*16) continue;
+        [[unroll]] for(uint j=0;j<4;j++) {
+            uint d=base+x+j*16;
+            if(PASS==0) {
+                if(d<=p.pos+dst/16) F(p.scores).v[dst*p.stride+d]=acc[i][j]*(1.0/16.0);
+            } else {
+                float gate=F(p.q).v[dst*512+256+d];
+                F(p.out_data).v[dst*256+d]=acc[i][j]*(1.0/(1.0+exp(-gate)));
+            }
+        }
+    }
+}

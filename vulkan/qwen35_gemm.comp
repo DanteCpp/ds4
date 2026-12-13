@@ -1,0 +1,100 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+layout(constant_id=0) const uint TYPE=12;
+#include "qwen35_quant.glsl"
+
+// On Vega, each workgroup reuses a weight tile across 64 or 128 tokens.
+// Pad LDS by one dword per row. Every lane participates in both barriers,
+// including lanes outside the last tile. Only the final stores are masked.
+#ifdef MIXED
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#define M 128
+#define N 128
+#define R 8
+#define C 8
+#define K 32
+#define ELEMENT float16_t
+#define PAD 2
+#else
+#define ELEMENT float
+#define PAD 1
+#define M 64
+#define N 64
+#define R 8
+#define C 4
+#define K 16
+#endif
+#define WG (M*N/(R*C))
+layout(local_size_x=WG) in;
+shared ELEMENT W[K][M+PAD];
+shared ELEMENT X[K][N+PAD];
+void main() {
+    uint tid=gl_LocalInvocationIndex;
+    uint row=gl_WorkGroupID.x*M, token=gl_WorkGroupID.y*N;
+    uint i=tid%(M/R), j=tid/(M/R);
+    uint stride=TYPE==8 ? 272 : TYPE==12 ? 144 : (TYPE==13 ? 176 : 210);
+    float acc[R][C];
+    [[unroll]] for(int r=0;r<R;r++)
+        [[unroll]] for(int c=0;c<C;c++) acc[r][c]=0;
+    for(uint k=0;k<p.cols;k+=K) {
+        barrier();
+        [[unroll]] for(uint z=0;z<M*K/8;z+=WG) {
+            uint w=(tid+z)/(K/8), l=(tid+z)%(K/8);
+            uint src=min(row+w,p.rows-1);
+            vec4 a,b;
+            // Match the low and high nibbles to two stripes 32 columns apart.
+            unpack8(p.weights+uint64_t(src*(p.cols/256)+k/256)*stride,(k/64)&3,(k%64)/8+l,a,b);
+            for(uint h=0;h<4;h++) {
+                W[l*4+h][w]=ELEMENT(a[h]);
+                W[l*4+h+K/2][w]=ELEMENT(b[h]);
+            }
+        }
+        [[unroll]] for(uint z=0;z<N*K/4;z+=WG) {
+            uint x=(tid+z)/(K/4), l=(tid+z)%(K/4);
+            uint src=min(token+x,p.count-1);
+            uint off=(k/64)*16+(k%64)/8+(l%(K/8))+(l/(K/8))*8;
+            vec4 v=V(p.input_data).v[src*(p.cols/4)+off];
+            for(uint h=0;h<4;h++) X[l*4+h][x]=ELEMENT(v[h]);
+        }
+        barrier();
+#ifdef MIXED
+        // Pair adjacent token columns for v_pk_fma_f16. Only this 32-term
+        // partial sum is FP16. Accumulate across tiles and add residuals in FP32.
+        f16vec2 part[R][C/2];
+        [[unroll]] for(int r=0;r<R;r++)
+            [[unroll]] for(int c=0;c<C/2;c++) part[r][c]=f16vec2(0);
+        [[unroll]] for(uint h=0;h<K;h++) {
+            [[unroll]] for(int r=0;r<R;r++)
+                [[unroll]] for(int c=0;c<C/2;c++) {
+                    uint t=2*(j+c*(N/C));
+                    part[r][c]+=W[h][i+r*(M/R)]*f16vec2(X[h][t],X[h][t+1]);
+                }
+        }
+        [[unroll]] for(int r=0;r<R;r++)
+            [[unroll]] for(int c=0;c<C;c++) acc[r][c]+=float(part[r][c/2][c%2]);
+#else
+        [[unroll]] for(uint h=0;h<K;h++) {
+            [[unroll]] for(int r=0;r<R;r++)
+                [[unroll]] for(int c=0;c<C;c++)
+                    acc[r][c]+=W[h][i+r*(M/R)]*X[h][j+c*(N/C)];
+        }
+#endif
+    }
+    [[unroll]] for(int r=0;r<R;r++)
+        [[unroll]] for(int c=0;c<C;c++) {
+            uint dst=row+i+r*(M/R);
+#ifdef MIXED
+            uint t=token+2*(j+(c/2)*(N/C))+c%2;
+#else
+            uint t=token+j+c*(N/C);
+#endif
+            if(dst<p.rows && t<p.count) {
+                uint idx=t*p.rows+dst;
+                F(p.result).v[idx]=acc[r][c]+(p.add!=0 ? F(p.result).v[idx] : 0.0);
+            }
+        }
+}

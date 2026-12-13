@@ -4,7 +4,7 @@
 #include "../ds4.c"
 #include "backend.h"
 
-enum { NLAYERS = 32, VOCAB = 248320, MAX_BATCH = 64, OUTPUT_TILE = 32768, STAGE = 192 << 20 };
+enum { NLAYERS = 32, VOCAB = 248320, MAX_BATCH = 256, OUTPUT_TILE = 32768, STAGE = 192 << 20 };
 typedef struct {
     ds4_tensor *t;
     size_t offset;
@@ -30,7 +30,7 @@ static Buffer buffers[NLAYERS + 8], stage[2], workspace, head, embeddings;
 static unsigned nbuffers, width, ff, wave, context, batch, position;
 static bool streaming;
 static ds4_tensor *embedding, *output, *final_norm;
-static addr x, norm, q, k, mix, alpha, beta, left, right, logits, rows, scale, partial, result;
+static addr scores_tmp, x, norm, q, k, mix, alpha, beta, left, right, logits, rows, scale, partial, result;
 static size_t used, state_bytes, stage_bytes;
 
 static Buffer allocate(size_t bytes) {
@@ -162,9 +162,16 @@ static void upload(Layer *l, Buffer b) {
 static void prepare(void) {
     wave = q35_init();
     if (!wave) ds4_die("requires a physical Vulkan GPU with 32- or 64-lane arithmetic subgroups");
+    if (!batch) batch = q35_default_batch();
     unsigned capacity = mtp_path && batch < 2 ? 2 : batch;
     size_t extra = mtp_path ? (60u << 20) + (size_t)context * 8192 : 0;
-    workspace = allocate((72u << 20) + (size_t)context * 8 * 2048 * 4 + extra);
+    // Reuse the prompt score matrix for up to two decode rows of split KV.
+    // 16 rows cover 2 * 260 floats per 64 cached tokens, including padding.
+    size_t scratch = 0;
+    if (wave == 64 && !getenv("DS4_Q35_ONLINE"))
+        scratch = (capacity < 16 ? 16 : capacity) * 16 * ((context + 63) & ~63u) * sizeof(float);
+    if (capacity > 64) extra += (size_t)(capacity - 64) * (256u << 10);
+    workspace = allocate((72u << 20) + (size_t)context * 8 * 2048 * 4 + extra + scratch);
     for (unsigned i = 0; i < NLAYERS + (mtp_path != NULL); i++) {
         Layer *l = &layers[i];
         if (i != NLAYERS && i % 4 != 3) {
@@ -205,6 +212,7 @@ static void prepare(void) {
         fprintf(stderr, "GPU resident: %.1f MiB weights, %.1f MiB state and scratch\n",
                 bytes / 1048576., ds4_gpu_tensor_bytes(workspace.buf) / 1048576.);
     }
+    if (scratch) scores_tmp = reserve(scratch);
     x = reserve(capacity * width * 4);
     norm = reserve(capacity * width * 4);
     q = reserve(capacity * 8192 * 4);
@@ -244,7 +252,7 @@ static void layer_step(unsigned i, unsigned n, addr x, unsigned pos, bool verify
         mat(l, l->v, norm, l->history + pos * 4096, n, false);
         q35_op(QUERY, (Op){q, l->base + l->qn.offset, q, 0, 256, pos, n}, 16);
         q35_op(KEY, (Op){k, l->base + l->kn.offset, l->state, 0, 256, pos, n}, 4);
-        q35_op(ATTN, (Op){q, l->state, mix, l->history, 256, pos, n}, 16);
+        q35_attention((Op){q, l->state, mix, l->history, 256, pos, n}, scores_tmp);
     } else {
         mat(l, l->alpha, norm, alpha, n, false);
         mat(l, l->beta, norm, beta, n, false);
@@ -475,14 +483,13 @@ static void generate(const char *prompt, unsigned max_tokens, bool think, bool c
 
 static void usage(void) {
     fprintf(stderr, "usage: ds4-qwen35 -m MODEL (-p PROMPT | --stdin) [-n N] [--stream-weights | --mtp FILE [--mtp-rows N]] [--think] "
-                    "[--batch 1..64] [--ctx 1..8192] [--logits FILE] [--check]\n");
+                    "[--batch 1..256] [--ctx 1..8192] [--logits FILE] [--check]\n");
 }
 int main(int argc, char **argv) {
     const char *path = NULL, *prompt = NULL, *dump = NULL;
     unsigned max_tokens = 32;
     bool think = false, check = false, lines = false;
     context = 1024;
-    batch = 32;
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
         if (!strcmp(a, "--stream-weights"))

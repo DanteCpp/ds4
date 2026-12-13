@@ -41,6 +41,17 @@ if [[ -n ${2:-} ]]; then
     compare_lines speculative --mtp "$2"
     cmp "$work/plain" "$work/speculative"
     cmp "$work/plain.txt" "$work/speculative.txt"
+    # Exercise the wide projection, partial query tiles and split KV. The
+    # prediction schedule can change, but the verified logits must not.
+    passage=$(printf 'A B-tree keeps related keys together in a page. %.0s' {1..15})
+    for mode in direct paired; do
+        options=()
+        if [[ $mode == paired ]]; then options=(--mtp "$2"); fi
+        "$runner" -m "$file" -p "$passage Explain the benefit in two sentences." \
+            -n 33 --batch 256 --logits "$work/$mode" "${options[@]}" > "$work/$mode.txt"
+    done
+    cmp "$work/direct" "$work/paired"
+    cmp "$work/direct.txt" "$work/paired.txt"
     echo "MTP verification and rollback logits match."
 fi
 # A second request in one process must see no state from the first.

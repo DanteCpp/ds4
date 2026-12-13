@@ -36,8 +36,9 @@ convolution history and recurrent state before each prompt. It resets the
 attention position and overwrites KV rows before use. It
 keeps compiled pipelines until EOF. Responses may contain line breaks.
 
-Generation is greedy. The default prompt batch is 32 tokens, the context is
-1,024 and the generation limit is 32. Use `--batch` up to 64 and `--ctx` up
+Generation is greedy. The default prompt batch is 256 tokens on AMD wave64 GPUs
+with sufficient shared memory and 32 elsewhere. The default context is
+1,024 and the generation limit is 32. Use `--batch` up to 256 and `--ctx` up
 to 8,192. The FP32 attention cache consumes 64 KiB per context token across
 the eight attention layers. The runner rejects requests exceeding the budget.
 `--check` validates the layout and prints the prompt token IDs without GPU
@@ -52,10 +53,24 @@ The runner uses DwarfStar's mmap GGUF parser, Qwen BPE and ChatML, sampler,
 Vulkan command ring, allocator and convolution and recurrent preparation shader.
 The new graph runs three Gated DeltaNet layers followed by one gated attention
 layer eight times. The packed matrix kernels specialize for wave width and
-weight type. A wave computes one output row, reusing dequantized vectors
-across up to eight prompt tokens. Recurrent state stays in registers across
-each prompt batch. Attention uses an online softmax and partial rotary
-embeddings. The 4B model shares the output projection with the embeddings.
+weight type. The 4B model shares the output projection with the embeddings.
+
+For AMD wave64, short projections and decode use a wave per output row.
+From 24 prompt tokens the kernel shares FP32 weight and activation tiles
+across 64 rows and 64 tokens. From 96 tokens the 128 × 128 kernel pairs
+token columns and accumulates 32 products in FP16 before adding each partial
+sum to FP32 registers. This can change logits and occasionally change a greedy
+choice. For diagnostics, set `DS4_Q35_GEMM=1` for FP32 tiles or
+`DS4_Q35_GEMM=0` for the one-wave projection. Keep the same batch size
+when comparing target-only and speculative runs.
+
+A 64-lane wave keeps eight recurrent rows in registers. Grouped attention
+shares K and V across query heads. For long prompts it computes scores in
+tiles, normalizes each causal row and multiplies by V. Decode merges online
+softmax results from 64-token KV blocks. Short contexts use online attention
+directly. The score buffer uses 128 MiB at batch 256 and context 8,192
+and is reused across all layers. `DS4_Q35_ONLINE=1` disables the new
+attention paths and their scratch allocation for comparison.
 
 By default, the runner uploads all weights once, including the 9B model's
 separate embedding matrix. Vulkan buffers hold the weights, activations,
@@ -121,9 +136,9 @@ memory before starting a large model.
 ## Container
 
 ```sh
-docker build --platform linux/amd64 -t ds4-qwen35:vega-nextn -f qwen35/Dockerfile .
+docker build --platform linux/amd64 -t ds4-qwen35:vega-tiled -f qwen35/Dockerfile .
 docker run --rm --network none --device "$RENDER" --group-add "$(stat -c %g "$RENDER")" \
-    -v "$MODEL:/model.gguf:ro" ds4-qwen35:vega-nextn \
+    -v "$MODEL:/model.gguf:ro" ds4-qwen35:vega-tiled \
     -m /model.gguf -p 'What is the capital of France?'
 ```
 
@@ -139,11 +154,31 @@ make VULKAN=1 test-qwen35
 
 The first command compares Q4_K, Q5_K, Q6_K and Q8_0 with independent CPU
 dot products for single-token and batched prompts. It tests indexed embedding
-reads, greedy selection, ties and invalid logits.
+reads, residual addition, greedy selection, ties and invalid logits. On wave64 it
+also compares tiled and split KV attention against online attention.
 The second requires enough memory for resident mode. It compares all logits
 across resident, repeated, single-token prefill and streamed runs on the same GPU, checks
 the context guard and asks a factual question. Passing a second predictor file
-also checks speculative decoding and forced rejections. GPU and driver combinations
+also checks speculative decoding, wide prefill and forced rejections. GPU and driver combinations
 can round differently. These are smoke and consistency checks, not a quality
 benchmark. The first prompt timing includes first-use shader compilation. Timings exclude
 model loading and state reset.
+
+## Vega benchmarks
+
+Run `qwen35/bench.sh "$MODEL" "$MTP"` to alternate two independent requests
+twice. Omit the predictor argument to measure ordinary greedy decoding.
+Use `qwen35/bench.sh --prompts` to pipe the same inputs into a container.
+With the current root README the prompts have 500 and 2,537 tokens on 4B.
+Check the runner's counts if that document changes. The longer request asks
+for a counting sequence with high draft acceptance. Report other kinds of
+completion separately.
+
+The container ships with the packaged Mesa driver. For a driver experiment,
+apply [radv-vega.patch](radv-vega.patch) to a clean Mesa 25.0.7 checkout
+with `git apply`. Build a headless RADV driver with ACO and use a private ICD
+manifest pointing to the resulting library. Set `VK_DRIVER_FILES` to that
+manifest for the benchmark process only. Compare the same driver with and
+without `RADV_PERFTEST=vega_compute`. This experimental option enables a
+unified APU heap and permits FP32 FMA contraction in compute shaders on
+GFX9 APUs. It did not consistently improve whole-model throughput on Vega 8.

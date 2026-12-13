@@ -24,6 +24,7 @@ enum { RMS, GATE, SWIGLU, QUERY, KEY, ATTN, ARGMAX, ARGMAX_FINAL, RMS_PAIR, CONV
 enum { ARGMAX_GROUPS = 256 };
 
 unsigned q35_init(void);
+unsigned q35_default_batch(void);
 addr q35_address(ds4_gpu_tensor *t);
 void q35_mat(Mat p, unsigned type);
 void q35_op(unsigned mode, Op p, unsigned groups);
@@ -33,3 +34,4 @@ static inline void q35_greedy(addr scores, addr partial, addr result, unsigned v
     q35_select(scores, partial, result, vocab, 0);
 }
 void q35_scan(Scan p);
+void q35_attention(Op p, addr scores);
