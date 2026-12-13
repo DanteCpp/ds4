@@ -1,142 +1,251 @@
 #version 460
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_EXT_control_flow_attributes : require
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
 
-// Four queries share a KV head. Tile 16 tokens (64 queries) against
-// 64 keys, then reuse the same tile shape for probabilities times V.
-layout(local_size_x_id=1) in;
-layout(constant_id=0) const uint PASS=0;
-layout(buffer_reference,std430,buffer_reference_align=4) buffer F { float v[]; };
-layout(buffer_reference,std430,buffer_reference_align=16) buffer V { vec4 v[]; };
+// Grouped-query attention over FP16 KV cache (4 Q heads per KV head, head_dim=256):
+// PASS==5: single-pass fused FlashAttention prefill (WG=512: 8 waves x 2 tokens = 16 tokens/WG,
+//          all 4 GQA heads in parallel per wave via 16-lane sub-groups, BK=16 in exact 16 KiB LDS).
+//          Reuses each FP16 K/V DRAM load across 16 query tokens (4x less KV DRAM traffic) while
+//          keeping exact FP32 QK/PV math (<1e-6 error vs online softmax).
+// PASS==3: multi-token shared-KV splitKV decode/verify (shares each FP16 KV load across TC tokens).
+// PASS==4: mergeKV reduction + output sigmoid gate.
+layout(local_size_x_id = 1) in;
+layout(constant_id = 0) const uint PASS = 0;
+layout(constant_id = 2) const uint TC = 1;
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer V { vec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer F16V4 { f16vec4 v[]; };
 layout(push_constant) uniform Args {
-    uint64_t q,k,v,out_data,scores;
-    uint pos,count,stride;
+    uint64_t q, k, v, out_data, scores;
+    uint pos, count, stride;
 } p;
 
-shared float A[16][65];
-shared float B[16][65];
+shared f16vec4 Ks[16][64];
+shared f16vec4 Vs[16][64];
 
-void normalize(uint row) {
-    uint base=row*p.stride, end=p.pos+row/16+1;
-    uint lane=gl_SubgroupInvocationID;
-    F s=F(p.scores);
-    float m=-3.4e38;
-    for(uint i=lane;i<end;i+=64) m=max(m,s.v[base+i]);
-    m=subgroupMax(m);
-    float sum=0;
-    for(uint i=lane;i<end;i+=64) {
-        float e=exp(s.v[base+i]-m);
-        s.v[base+i]=e;
-        sum+=e;
-    }
-    float inv=1.0/subgroupAdd(sum);
-    for(uint i=lane;i<((end+15)&~15u);i+=64)
-        s.v[base+i]=i<end ? s.v[base+i]*inv : 0.0;
+float reduce16(float x) {
+    x += subgroupShuffleXor(x, 1u);
+    x += subgroupShuffleXor(x, 2u);
+    x += subgroupShuffleXor(x, 4u);
+    x += subgroupShuffleXor(x, 8u);
+    return x;
 }
 
-// Each wave reads a 64-token KV block once for the four query heads
-// that share it. Save unnormalized numerators, maxima and denominators.
-void splitKV() {
-    uint lane=gl_SubgroupInvocationID, block=gl_WorkGroupID.x;
-    uint t=gl_WorkGroupID.y, g=gl_WorkGroupID.z, row=t*16+g*4;
-    uint end=min((block+1)*64,p.pos+t+1);
-    if(block*64>=end) return;
-    vec4 q[4], acc[4];
-    float m[4], sum[4];
-    [[unroll]] for(int i=0;i<4;i++) {
-        q[i]=V(p.q).v[(row+i)*128+lane];
-        m[i]=-3.4e38;
-        sum[i]=0;
-        acc[i]=vec4(0);
+void flashPrefill() {
+    uint tid = gl_LocalInvocationIndex;
+    uint sg = tid >> 6u;    // 0..7 (8 waves per WG)
+    uint lane = tid & 63u;
+    uint h = lane >> 4u;    // 0..3: all 4 GQA heads in parallel
+    uint sub = lane & 15u;  // 0..15: 16 lanes per Q head (4 x vec4 = 16 dims)
+    uint t0 = gl_WorkGroupID.x * 16u;
+    uint ta = t0 + sg;
+    uint tb = t0 + sg + 8u;
+    uint g = gl_WorkGroupID.y;
+    bool va = ta < p.count;
+    bool vb = tb < p.count;
+    uint qa_row = ta * 16u + g * 4u + h;
+    uint qb_row = tb * 16u + g * 4u + h;
+
+    const float SCALE = 1.4426950408889634 / 16.0;
+    vec4 qa0 = va ? V(p.q).v[qa_row * 128u + sub] * SCALE       : vec4(0.0);
+    vec4 qa1 = va ? V(p.q).v[qa_row * 128u + sub + 16u] * SCALE : vec4(0.0);
+    vec4 qa2 = va ? V(p.q).v[qa_row * 128u + sub + 32u] * SCALE : vec4(0.0);
+    vec4 qa3 = va ? V(p.q).v[qa_row * 128u + sub + 48u] * SCALE : vec4(0.0);
+    vec4 qb0 = vb ? V(p.q).v[qb_row * 128u + sub] * SCALE       : vec4(0.0);
+    vec4 qb1 = vb ? V(p.q).v[qb_row * 128u + sub + 16u] * SCALE : vec4(0.0);
+    vec4 qb2 = vb ? V(p.q).v[qb_row * 128u + sub + 32u] * SCALE : vec4(0.0);
+    vec4 qb3 = vb ? V(p.q).v[qb_row * 128u + sub + 48u] * SCALE : vec4(0.0);
+
+    vec4 aa0 = vec4(0.0), aa1 = vec4(0.0), aa2 = vec4(0.0), aa3 = vec4(0.0);
+    vec4 ab0 = vec4(0.0), ab1 = vec4(0.0), ab2 = vec4(0.0), ab3 = vec4(0.0);
+    float ma = -3.4e38, la = 0.0;
+    float mb = -3.4e38, lb = 0.0;
+
+    uint max_k = p.pos + min(t0 + 16u, p.count);
+    uint lim_a = p.pos + ta + 1u;
+    uint lim_b = p.pos + tb + 1u;
+    F16V4 kbuf = F16V4(p.k), vbuf = F16V4(p.v);
+
+    [[dont_unroll]] for (uint k0 = 0; k0 < max_k; k0 += 16u) {
+        // 512 threads load 16 x 64 f16vec4 = 2 loads per thread.
+        [[unroll]] for (uint z = 0; z < 2; z++) {
+            uint r = sg + z * 8u;
+            uint kk = k0 + r;
+            if (kk < max_k) {
+                uint off = (kk * 4u + g) * 64u + lane;
+                Ks[r][lane] = kbuf.v[off];
+                Vs[r][lane] = vbuf.v[off];
+            }
+        }
+        barrier();
+        if (va && vb && k0 + 16u <= lim_a) {
+            // Fast interior path: both tokens attend all 16 keys; share every K/V LDS read!
+            [[unroll]] for (uint dk0 = 0; dk0 < 16u; dk0 += 4u) {
+                float sa[4], sb[4];
+                [[unroll]] for (uint u = 0; u < 4u; u++) {
+                    vec4 k0v = vec4(Ks[dk0 + u][sub]);
+                    vec4 k1v = vec4(Ks[dk0 + u][sub + 16u]);
+                    vec4 k2v = vec4(Ks[dk0 + u][sub + 32u]);
+                    vec4 k3v = vec4(Ks[dk0 + u][sub + 48u]);
+                    sa[u] = reduce16(dot(qa0, k0v) + dot(qa1, k1v) + dot(qa2, k2v) + dot(qa3, k3v));
+                    sb[u] = reduce16(dot(qb0, k0v) + dot(qb1, k1v) + dot(qb2, k2v) + dot(qb3, k3v));
+                }
+                float na = max(ma, max(max(sa[0], sa[1]), max(sa[2], sa[3])));
+                float ala = exp2(ma - na);
+                float wa0 = exp2(sa[0] - na), wa1 = exp2(sa[1] - na), wa2 = exp2(sa[2] - na), wa3 = exp2(sa[3] - na);
+                ma = na;
+                la = ala * la + (wa0 + wa1 + wa2 + wa3);
+
+                float nb = max(mb, max(max(sb[0], sb[1]), max(sb[2], sb[3])));
+                float alb = exp2(mb - nb);
+                float wb0 = exp2(sb[0] - nb), wb1 = exp2(sb[1] - nb), wb2 = exp2(sb[2] - nb), wb3 = exp2(sb[3] - nb);
+                mb = nb;
+                lb = alb * lb + (wb0 + wb1 + wb2 + wb3);
+
+                vec4 v0 = vec4(Vs[dk0 + 0u][sub]), v1 = vec4(Vs[dk0 + 1u][sub]);
+                vec4 v2 = vec4(Vs[dk0 + 2u][sub]), v3 = vec4(Vs[dk0 + 3u][sub]);
+                aa0 = ala * aa0 + wa0 * v0 + wa1 * v1 + wa2 * v2 + wa3 * v3;
+                ab0 = alb * ab0 + wb0 * v0 + wb1 * v1 + wb2 * v2 + wb3 * v3;
+
+                v0 = vec4(Vs[dk0 + 0u][sub + 16u]); v1 = vec4(Vs[dk0 + 1u][sub + 16u]);
+                v2 = vec4(Vs[dk0 + 2u][sub + 16u]); v3 = vec4(Vs[dk0 + 3u][sub + 16u]);
+                aa1 = ala * aa1 + wa0 * v0 + wa1 * v1 + wa2 * v2 + wa3 * v3;
+                ab1 = alb * ab1 + wb0 * v0 + wb1 * v1 + wb2 * v2 + wb3 * v3;
+
+                v0 = vec4(Vs[dk0 + 0u][sub + 32u]); v1 = vec4(Vs[dk0 + 1u][sub + 32u]);
+                v2 = vec4(Vs[dk0 + 2u][sub + 32u]); v3 = vec4(Vs[dk0 + 3u][sub + 32u]);
+                aa2 = ala * aa2 + wa0 * v0 + wa1 * v1 + wa2 * v2 + wa3 * v3;
+                ab2 = alb * ab2 + wb0 * v0 + wb1 * v1 + wb2 * v2 + wb3 * v3;
+
+                v0 = vec4(Vs[dk0 + 0u][sub + 48u]); v1 = vec4(Vs[dk0 + 1u][sub + 48u]);
+                v2 = vec4(Vs[dk0 + 2u][sub + 48u]); v3 = vec4(Vs[dk0 + 3u][sub + 48u]);
+                aa3 = ala * aa3 + wa0 * v0 + wa1 * v1 + wa2 * v2 + wa3 * v3;
+                ab3 = alb * ab3 + wb0 * v0 + wb1 * v1 + wb2 * v2 + wb3 * v3;
+            }
+        } else {
+            if (va && k0 < lim_a) {
+                uint kend = min(16u, lim_a - k0);
+                for (uint dk = 0; dk < kend; dk++) {
+                    float s = reduce16(dot(qa0, vec4(Ks[dk][sub])) + dot(qa1, vec4(Ks[dk][sub + 16u])) +
+                                       dot(qa2, vec4(Ks[dk][sub + 32u])) + dot(qa3, vec4(Ks[dk][sub + 48u])));
+                    float next = max(ma, s), al = exp2(ma - next), w = exp2(s - next);
+                    ma = next; la = al * la + w;
+                    aa0 = al * aa0 + w * vec4(Vs[dk][sub]);
+                    aa1 = al * aa1 + w * vec4(Vs[dk][sub + 16u]);
+                    aa2 = al * aa2 + w * vec4(Vs[dk][sub + 32u]);
+                    aa3 = al * aa3 + w * vec4(Vs[dk][sub + 48u]);
+                }
+            }
+            if (vb && k0 < lim_b) {
+                uint kend = min(16u, lim_b - k0);
+                for (uint dk = 0; dk < kend; dk++) {
+                    float s = reduce16(dot(qb0, vec4(Ks[dk][sub])) + dot(qb1, vec4(Ks[dk][sub + 16u])) +
+                                       dot(qb2, vec4(Ks[dk][sub + 32u])) + dot(qb3, vec4(Ks[dk][sub + 48u])));
+                    float next = max(mb, s), al = exp2(mb - next), w = exp2(s - next);
+                    mb = next; lb = al * lb + w;
+                    ab0 = al * ab0 + w * vec4(Vs[dk][sub]);
+                    ab1 = al * ab1 + w * vec4(Vs[dk][sub + 16u]);
+                    ab2 = al * ab2 + w * vec4(Vs[dk][sub + 32u]);
+                    ab3 = al * ab3 + w * vec4(Vs[dk][sub + 48u]);
+                }
+            }
+        }
+        barrier();
     }
-    for(uint k=block*64;k<end;k++) {
-        uint off=(k*4+g)*64+lane;
-        vec4 key=V(p.k).v[off], value=V(p.v).v[off];
-        [[unroll]] for(int i=0;i<4;i++) {
-            float s=subgroupAdd(dot(q[i],key))*(1.0/16.0);
-            float next=max(m[i],s), a=exp(m[i]-next), b=exp(s-next);
-            acc[i]=a*acc[i]+b*value;
-            sum[i]=a*sum[i]+b;
-            m[i]=next;
+    if (va) {
+        float inv = 1.0 / la;
+        V(p.out_data).v[qa_row * 64u + sub]       = (aa0 * inv) * (1.0 / (1.0 + exp(-V(p.q).v[qa_row * 128u + 64u + sub])));
+        V(p.out_data).v[qa_row * 64u + sub + 16u] = (aa1 * inv) * (1.0 / (1.0 + exp(-V(p.q).v[qa_row * 128u + 64u + sub + 16u])));
+        V(p.out_data).v[qa_row * 64u + sub + 32u] = (aa2 * inv) * (1.0 / (1.0 + exp(-V(p.q).v[qa_row * 128u + 64u + sub + 32u])));
+        V(p.out_data).v[qa_row * 64u + sub + 48u] = (aa3 * inv) * (1.0 / (1.0 + exp(-V(p.q).v[qa_row * 128u + 64u + sub + 48u])));
+    }
+    if (vb) {
+        float inv = 1.0 / lb;
+        V(p.out_data).v[qb_row * 64u + sub]       = (ab0 * inv) * (1.0 / (1.0 + exp(-V(p.q).v[qb_row * 128u + 64u + sub])));
+        V(p.out_data).v[qb_row * 64u + sub + 16u] = (ab1 * inv) * (1.0 / (1.0 + exp(-V(p.q).v[qb_row * 128u + 64u + sub + 16u])));
+        V(p.out_data).v[qb_row * 64u + sub + 32u] = (ab2 * inv) * (1.0 / (1.0 + exp(-V(p.q).v[qb_row * 128u + 64u + sub + 32u])));
+        V(p.out_data).v[qb_row * 64u + sub + 48u] = (ab3 * inv) * (1.0 / (1.0 + exp(-V(p.q).v[qb_row * 128u + 64u + sub + 48u])));
+    }
+}
+
+// Each wave reads a 64-token FP16 KV block once for 2 GQA heads across TC verify tokens (1..4).
+void splitKV() {
+    uint lane = gl_SubgroupInvocationID;
+    uint block = gl_WorkGroupID.x;
+    uint g_half = gl_WorkGroupID.z; // 0..7 (4 KV heads x 2 head-pairs)
+    uint g = g_half >> 1u;
+    uint h0 = (g_half & 1u) * 2u;
+    uint end = min((block + 1u) * 64u, p.pos + TC);
+    if (block * 64u >= end) return;
+
+    vec4 qv[TC * 2], acc[TC * 2];
+    float m[TC * 2], sum[TC * 2];
+    [[unroll]] for (uint t = 0; t < TC; t++) {
+        uint row = t * 16u + g * 4u + h0;
+        [[unroll]] for (uint i = 0; i < 2; i++) {
+            uint idx = t * 2u + i;
+            qv[idx] = V(p.q).v[(row + i) * 128u + lane];
+            m[idx] = -3.4e38;
+            sum[idx] = 0.0;
+            acc[idx] = vec4(0.0);
         }
     }
-    [[unroll]] for(int i=0;i<4;i++) {
-        uint off=((row+i)*(p.stride/64)+block)*65;
-        V(p.scores).v[off+lane]=acc[i];
-        if(lane==0) V(p.scores).v[off+64]=vec4(m[i],sum[i],0,0);
+    F16V4 kbuf = F16V4(p.k), vbuf = F16V4(p.v);
+    for (uint k = block * 64u; k < end; k++) {
+        uint off = (k * 4u + g) * 64u + lane;
+        vec4 key = vec4(kbuf.v[off]);
+        vec4 value = vec4(vbuf.v[off]);
+        [[unroll]] for (uint t = 0; t < TC; t++) {
+            if (k <= p.pos + t) {
+                [[unroll]] for (uint i = 0; i < 2; i++) {
+                    uint idx = t * 2u + i;
+                    float s = subgroupAdd(dot(qv[idx], key)) * (1.0 / 16.0);
+                    float next = max(m[idx], s), a = exp(m[idx] - next), b = exp(s - next);
+                    acc[idx] = a * acc[idx] + b * value;
+                    sum[idx] = a * sum[idx] + b;
+                    m[idx] = next;
+                }
+            }
+        }
+    }
+    uint nblocks = p.stride >> 6u;
+    [[unroll]] for (uint t = 0; t < TC; t++) {
+        if (block * 64u > p.pos + t) continue;
+        uint row = t * 16u + g * 4u + h0;
+        [[unroll]] for (uint i = 0; i < 2; i++) {
+            uint idx = t * 2u + i;
+            uint off = ((row + i) * nblocks + block) * 65u;
+            V(p.scores).v[off + lane] = acc[idx];
+            if (lane == 0u) V(p.scores).v[off + 64u] = vec4(m[idx], sum[idx], 0.0, 0.0);
+        }
     }
 }
 
 void mergeKV() {
-    uint lane=gl_SubgroupInvocationID, row=gl_WorkGroupID.x;
-    uint off=row*(p.stride/64)*65;
-    vec4 acc=V(p.scores).v[off+lane];
-    vec2 stats=V(p.scores).v[off+64].xy;
-    for(uint i=1;i<=(p.pos+row/16)/64;i++) {
-        off+=65;
-        vec2 s=V(p.scores).v[off+64].xy;
-        float next=max(stats.x,s.x), a=exp(stats.x-next), b=exp(s.x-next);
-        acc=a*acc+b*V(p.scores).v[off+lane];
-        stats=vec2(next,a*stats.y+b*s.y);
+    uint lane = gl_SubgroupInvocationID, row = gl_WorkGroupID.x;
+    uint off = row * (p.stride >> 6u) * 65u;
+    vec4 acc = V(p.scores).v[off + lane];
+    vec2 stats = V(p.scores).v[off + 64u].xy;
+    uint last = (p.pos + (row >> 4u)) >> 6u;
+    for (uint i = 1; i <= last; i++) {
+        off += 65u;
+        vec2 s = V(p.scores).v[off + 64u].xy;
+        float next = max(stats.x, s.x), a = exp(stats.x - next), b = exp(s.x - next);
+        acc = a * acc + b * V(p.scores).v[off + lane];
+        stats = vec2(next, a * stats.y + b * s.y);
     }
-    vec4 gate=V(p.q).v[row*128+64+lane];
-    V(p.out_data).v[row*64+lane]=acc/stats.y*(1.0/(1.0+exp(-gate)));
+    vec4 gate = V(p.q).v[row * 128u + 64u + lane];
+    V(p.out_data).v[row * 64u + lane] = (acc / stats.y) * (1.0 / (1.0 + exp(-gate)));
 }
 
 void main() {
-    if(PASS==3) { splitKV(); return; }
-    if(PASS==4) { mergeKV(); return; }
-    if(PASS==1) {
-        normalize(gl_WorkGroupID.x);
-        return;
-    }
-    uint base=64*gl_WorkGroupID.x, start=16*gl_WorkGroupID.y, group=gl_WorkGroupID.z;
-    uint end=p.pos+min(start+16,p.count);
-    if(PASS==0 && base>=end) return;
-    uint tid=gl_LocalInvocationIndex, x=tid%16, y=tid/16;
-    uint row=(start+tid/16)*16+group*4+(tid/4)%4;
-    uint col=base+tid/4;
-    uint size=PASS==0 ? 256 : (end+15)&~15u;
-    float acc[4][4];
-    [[unroll]] for(int i=0;i<4;i++)
-        [[unroll]] for(int j=0;j<4;j++) acc[i][j]=0.0;
-    for(uint k=0;k<size;k+=16) {
-        vec4 a=vec4(0),b=vec4(0);
-        if(row<p.count*16) {
-            if(PASS==0) a=V(p.q).v[row*128+k/4+tid%4];
-            else if(k<p.pos+row/16+1) a=V(p.scores).v[row*(p.stride/4)+k/4+tid%4];
-        }
-        if(PASS==0) {
-            if(col<end) b=V(p.k).v[(col*4+group)*64+k/4+tid%4];
-        } else if(k+y<end) {
-            b=V(p.v).v[((k+y)*4+group)*64+base/4+x];
-        }
-        barrier();
-        for(uint i=0;i<4;i++) {
-            A[4*(tid%4)+i][tid/4]=a[i];
-            if(PASS==0) B[4*(tid%4)+i][tid/4]=b[i];
-            else B[y][4*x+i]=b[i];
-        }
-        barrier();
-        [[unroll]] for(int h=0;h<16;h++)
-            [[unroll]] for(int i=0;i<4;i++)
-                [[unroll]] for(int j=0;j<4;j++)
-                    acc[i][j]+=A[h][y+16*i]*B[h][x+16*j];
-    }
-    [[unroll]] for(uint i=0;i<4;i++) {
-        uint dst=(start+y/4+4*i)*16+group*4+y%4;
-        if(dst>=p.count*16) continue;
-        [[unroll]] for(uint j=0;j<4;j++) {
-            uint d=base+x+j*16;
-            if(PASS==0) {
-                if(d<=p.pos+dst/16) F(p.scores).v[dst*p.stride+d]=acc[i][j]*(1.0/16.0);
-            } else {
-                float gate=F(p.q).v[dst*512+256+d];
-                F(p.out_data).v[dst*256+d]=acc[i][j]*(1.0/(1.0+exp(-gate)));
-            }
-        }
-    }
+    if (PASS == 5) { flashPrefill(); return; }
+    if (PASS == 3) { splitKV(); return; }
+    if (PASS == 4) { mergeKV(); return; }
 }

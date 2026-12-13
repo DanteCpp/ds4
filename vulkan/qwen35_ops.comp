@@ -1,66 +1,118 @@
 #version 460
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 
 layout(local_size_x_id=1) in;
 layout(constant_id=0) const uint OP=0;
+layout(buffer_reference,std430,buffer_reference_align=2) buffer F16 { float16_t v[]; };
+layout(buffer_reference,std430,buffer_reference_align=8) buffer F16V4 { f16vec4 v[]; };
 layout(buffer_reference,std430,buffer_reference_align=4) buffer F { float v[]; };
+layout(buffer_reference,std430,buffer_reference_align=8) buffer V2 { vec2 v[]; };
+layout(buffer_reference,std430,buffer_reference_align=16) buffer V4 { vec4 v[]; };
 layout(buffer_reference,std430,buffer_reference_align=4) buffer Tokens { uint id[]; };
 layout(push_constant) uniform Args {
     uint64_t x,w,y,z;
     uint width, pos, count;
 } p;
 float sigmoid(float x) { return 1.0/(1.0+exp(-x)); }
+vec2 sigmoid2(vec2 x) { return 1.0/(1.0+exp(-x)); }
+vec4 sigmoid4(vec4 x) { return 1.0/(1.0+exp(-x)); }
 void main() {
     uint h=gl_WorkGroupID.x, t=gl_WorkGroupID.y;
     uint lane=gl_SubgroupInvocationID, wave=gl_SubgroupSize;
     F x=F(p.x), w=F(p.w), y=F(p.y), z=F(p.z);
-    if(OP==0 || OP==1 || OP==8) {
-        // Per-token RMSNorm or per-head Gated DeltaNet output norm + SiLU.
-        uint base=(t*gl_NumWorkGroups.x+h)*p.width;
+    if(OP==0 || OP==8) {
+        // Per-token RMSNorm vectorized with vec4.
+        uint w4=p.width>>2;
+        uint base=(t*gl_NumWorkGroups.x+h)*w4;
+        uint dst=OP==8 ? 2*base : base;
+        V4 x4=V4(p.x), wv4=V4(p.w), y4=V4(p.y);
         float ss=0;
-        for(uint i=lane;i<p.width;i+=wave) ss+=x.v[base+i]*x.v[base+i];
+        for(uint i=lane;i<w4;i+=wave) {
+            vec4 v=x4.v[base+i];
+            ss+=dot(v,v);
+        }
         float inv=inversesqrt(subgroupAdd(ss)/float(p.width)+1e-6);
-        for(uint i=lane;i<p.width;i+=wave) {
-            float v=x.v[base+i]*inv*w.v[i];
-            if (OP==1) { float g=z.v[base+i]; v*=g*sigmoid(g); }
-            // RMS_PAIR writes one half of each concatenated embedding/hidden row.
-            y.v[(OP==8 ? 2*base : base)+i]=v;
+        for(uint i=lane;i<w4;i+=wave)
+            y4.v[dst+i]=x4.v[base+i]*inv*wv4.v[i];
+    } else if(OP==1) {
+        // Per-head Gated DeltaNet output norm + SiLU (width=128 -> 64 vec2s).
+        uint w2=p.width>>1;
+        uint base=(t*gl_NumWorkGroups.x+h)*w2;
+        V2 x2=V2(p.x), w2b=V2(p.w), y2=V2(p.y), z2=V2(p.z);
+        float ss=0;
+        for(uint i=lane;i<w2;i+=wave) {
+            vec2 v=x2.v[base+i];
+            ss+=dot(v,v);
+        }
+        float inv=inversesqrt(subgroupAdd(ss)/float(p.width)+1e-6);
+        for(uint i=lane;i<w2;i+=wave) {
+            vec2 g=z2.v[base+i];
+            y2.v[base+i]=x2.v[base+i]*inv*w2b.v[i]*(g*sigmoid2(g));
         }
     } else if(OP==2) {
-        uint i=t*p.width+h*wave+lane;
-        float g=x.v[i];
-        y.v[i]=g*sigmoid(g)*w.v[i];
+        uint i=t*(p.width>>2)+h*wave+lane;
+        vec4 g=V4(p.x).v[i];
+        V4(p.y).v[i]=g*sigmoid4(g)*V4(p.w).v[i];
     } else if(OP==3 || OP==4) {
         // Q is interleaved with a 256-wide gate. Only 64 coordinates rotate.
+        // KEY (OP==4) writes directly into the FP16 K cache.
         uint base=(t*gl_NumWorkGroups.x+h)*(OP==3 ? 512 : 256);
         uint dest=OP==3 ? base : ((p.pos+t)*4+h)*256;
+        V4 x4=V4(p.x), wv4=V4(p.w);
+        uint b4=base>>2, d4=dest>>2;
         float ss=0;
-        for(uint i=lane;i<256;i+=wave) ss+=x.v[base+i]*x.v[base+i];
-        float inv=inversesqrt(subgroupAdd(ss)/256.0+1e-6);
-        if(lane<32) {
-            float theta=float(p.pos+t)*pow(1e7,-float(lane)/32.0);
-            float a=x.v[base+lane]*w.v[lane]*inv;
-            float b=x.v[base+lane+32]*w.v[lane+32]*inv;
-            y.v[dest+lane]=a*cos(theta)-b*sin(theta);
-            y.v[dest+lane+32]=b*cos(theta)+a*sin(theta);
+        for(uint i=lane;i<64;i+=wave) {
+            vec4 v=x4.v[b4+i];
+            ss+=dot(v,v);
         }
-        for(uint i=64+lane;i<256;i+=wave) y.v[dest+i]=x.v[base+i]*inv*w.v[i];
+        float inv=inversesqrt(subgroupAdd(ss)/256.0+1e-6);
+        if(OP==3) {
+            V4 y4=V4(p.y);
+            if(lane<32) {
+                float theta=float(p.pos+t)*pow(1e7,-float(lane)/32.0);
+                float a=x.v[base+lane]*w.v[lane]*inv;
+                float b=x.v[base+lane+32]*w.v[lane+32]*inv;
+                y.v[dest+lane]=a*cos(theta)-b*sin(theta);
+                y.v[dest+lane+32]=b*cos(theta)+a*sin(theta);
+            }
+            for(uint i=16+lane;i<64;i+=wave) y4.v[d4+i]=x4.v[b4+i]*inv*wv4.v[i];
+        } else {
+            F16 y16=F16(p.y);
+            F16V4 y16v4=F16V4(p.y);
+            if(lane<32) {
+                float theta=float(p.pos+t)*pow(1e7,-float(lane)/32.0);
+                float a=x.v[base+lane]*w.v[lane]*inv;
+                float b=x.v[base+lane+32]*w.v[lane+32]*inv;
+                y16.v[dest+lane]=float16_t(a*cos(theta)-b*sin(theta));
+                y16.v[dest+lane+32]=float16_t(b*cos(theta)+a*sin(theta));
+            }
+            for(uint i=16+lane;i<64;i+=wave) y16v4.v[d4+i]=f16vec4(x4.v[b4+i]*inv*wv4.v[i]);
+        }
+    } else if(OP==10) {
+        // Pack FP32 V projections [count, 4, 256] into the FP16 V cache at pos+t.
+        uint b4=(t*4u+h)*64u, d4=((p.pos+t)*4u+h)*64u;
+        V4 x4=V4(p.x);
+        F16V4 y16v4=F16V4(p.y);
+        for(uint i=lane;i<64u;i+=wave) y16v4.v[d4+i]=f16vec4(x4.v[b4+i]);
     } else if(OP==5) {
-        // Online softmax, no score matrix. Four Q heads share each KV head.
+        // Online softmax over FP16 KV cache, no score matrix. Four Q heads share each KV head.
         uint q=(t*16+h)*512;
         float acc[8], query[8];
         for(uint j=0;j<256/wave;j++) { acc[j]=0; query[j]=x.v[q+lane+j*wave]; }
+        F16 k16=F16(p.w), v16=F16(p.z);
         float m=-3.4e38, sum=0;
         for(uint k=0;k<=p.pos+t;k++) {
             uint kv=(k*4+h/4)*256+lane;
             float s=0;
-            for(uint j=0;j<256/wave;j++) s+=query[j]*w.v[kv+j*wave];
+            for(uint j=0;j<256/wave;j++) s+=query[j]*float(k16.v[kv+j*wave]);
             s=subgroupAdd(s)*(1.0/16.0);
             float next=max(m,s), a=exp(m-next), b=exp(s-next);
-            for(uint j=0;j<256/wave;j++) acc[j]=a*acc[j]+b*z.v[kv+j*wave];
+            for(uint j=0;j<256/wave;j++) acc[j]=a*acc[j]+b*float(v16.v[kv+j*wave]);
             sum=a*sum+b; m=next;
         }
         for(uint j=0;j<256/wave;j++) {
@@ -68,10 +120,23 @@ void main() {
             y.v[(t*16+h)*256+i]=acc[j]/sum*sigmoid(x.v[q+256+i]);
         }
     } else if(OP==9) {
+        // Snapshot conv history after step p.pos (0, 1, or 2) of a multi-token verify batch.
+        uint w4=p.width>>2;
         uint i=h*wave+lane;
-        y.v[i]=w.v[p.width+i];
-        y.v[p.width+i]=w.v[2*p.width+i];
-        y.v[2*p.width+i]=x.v[i];
+        V4 x4=V4(p.x), w4b=V4(p.w), y4=V4(p.y);
+        if(p.pos==0u) {
+            y4.v[i]=w4b.v[w4+i];
+            y4.v[w4+i]=w4b.v[2*w4+i];
+            y4.v[2*w4+i]=x4.v[i];
+        } else if(p.pos==1u) {
+            y4.v[i]=w4b.v[2*w4+i];
+            y4.v[w4+i]=x4.v[i];
+            y4.v[2*w4+i]=x4.v[w4+i];
+        } else {
+            y4.v[i]=x4.v[i];
+            y4.v[w4+i]=x4.v[w4+i];
+            y4.v[2*w4+i]=x4.v[2*w4+i];
+        }
     } else if(OP==6 || OP==7) {
         // Reduce the vocabulary, then the winning IDs. Keep the lowest ID
         // on a tie. Propagate any nonfinite score through the width sentinel.

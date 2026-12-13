@@ -1,0 +1,225 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_GOOGLE_include_directive : require
+
+// Wave64 multi-row factored GEMV for decode and multi-token verification (1..4 tokens).
+// 16 lanes per 256-element superblock (4 superblocks per wave = 1024 cols/iter).
+// Splits the low (a) and high (b) 8-element halves into two sequential passes per superblock
+// so only half the activation VGPRs are live at once (3-8 waves/SIMD across TILE=1..4).
+// MODE_NR encodes NR = MODE_NR & 7 and fused gate+up+SwiGLU when MODE_NR >= 8 (up in p.ids).
+layout(local_size_x = 64) in;
+layout(constant_id = 0) const uint TYPE = 12;
+layout(constant_id = 1) const uint MODE_NR = 4;
+layout(constant_id = 2) const uint TILE = 1;
+#include "qwen35_quant.glsl"
+
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer U64V { uvec2 v[]; };
+
+const bool DO_SWIGLU = (MODE_NR >= 8u);
+const uint NR = MODE_NR & 7u;
+
+void decode_a(uint64_t wptr, uint g, uint q2, uint l2, out vec4 a0, out vec4 a1, out float sc, out float mn) {
+    if (TYPE == 15u) {
+        U64V u64 = U64V(wptr);
+        uint off = g >> 1u, part = g & 1u, sh = 4u * part;
+        uvec2 hw = u64.v[16u + off * 4u + q2] >> sh;
+        uvec2 l0 = u64.v[off * 8u + q2] >> sh;
+        a0 = vec4((uvec4(l0.x, l0.x >> 8u, l0.x >> 16u, l0.x >> 24u) & 15u) |
+                  ((uvec4(hw.x, hw.x >> 8u, hw.x >> 16u, hw.x >> 24u) & 3u) << 4u));
+        a1 = vec4((uvec4(l0.y, l0.y >> 8u, l0.y >> 16u, l0.y >> 24u) & 15u) |
+                  ((uvec4(hw.y, hw.y >> 8u, hw.y >> 16u, hw.y >> 24u) & 3u) << 4u));
+        uint sw = U32(wptr).v[48u + g];
+        int sbit = int((q2 >> 1u) * 8u);
+        float d = unpackHalf2x16(uint(U16(wptr).v[104u])).x;
+        sc = float(bitfieldExtract(int(sw), sbit, 8)) * d;
+        mn = 0.0;
+    } else if (TYPE == 14u) {
+        U16 u16 = U16(wptr);
+        uint off = g >> 1u, part = g & 1u, sh = 4u * part;
+        uint hi_i = (32u + off * 8u + l2) * 2u;
+        uint lo_i = (off * 16u + l2) * 2u;
+        uint hw0 = (uint(u16.v[hi_i]) | (uint(u16.v[hi_i + 1u]) << 16u)) >> sh;
+        uint hw1 = (uint(u16.v[hi_i + 2u]) | (uint(u16.v[hi_i + 3u]) << 16u)) >> sh;
+        uint l00 = (uint(u16.v[lo_i]) | (uint(u16.v[lo_i + 1u]) << 16u)) >> sh;
+        uint l01 = (uint(u16.v[lo_i + 2u]) | (uint(u16.v[lo_i + 3u]) << 16u)) >> sh;
+        a0 = vec4((uvec4(l00, l00 >> 8u, l00 >> 16u, l00 >> 24u) & 15u) |
+                  ((uvec4(hw0, hw0 >> 8u, hw0 >> 16u, hw0 >> 24u) & 3u) << 4u));
+        a1 = vec4((uvec4(l01, l01 >> 8u, l01 >> 16u, l01 >> 24u) & 15u) |
+                  ((uvec4(hw1, hw1 >> 8u, hw1 >> 16u, hw1 >> 24u) & 3u) << 4u));
+        int sbit = int((q2 >> 1u) * 8u);
+        float d = unpackHalf2x16(uint(u16.v[104u])).x;
+        sc = float(bitfieldExtract(int(uint(u16.v[96u + 2u * g])), sbit, 8)) * d;
+        mn = 0.0;
+    } else {
+        U64V u64 = U64V(wptr);
+        uvec2 qw = u64.v[(TYPE == 13u ? 6u : 2u) + 4u * g + q2];
+        uvec4 a0u = uvec4(qw.x, qw.x >> 8u, qw.x >> 16u, qw.x >> 24u) & 15u;
+        uvec4 a1u = uvec4(qw.y, qw.y >> 8u, qw.y >> 16u, qw.y >> 24u) & 15u;
+        if (TYPE == 13u) {
+            uvec2 hw = u64.v[2u + q2] >> (2u * g);
+            a0u |= (uvec4(hw.x, hw.x >> 8u, hw.x >> 16u, hw.x >> 24u) & 1u) << 4u;
+            a1u |= (uvec4(hw.y, hw.y >> 8u, hw.y >> 16u, hw.y >> 24u) & 1u) << 4u;
+        }
+        uvec4 hdr = Header(wptr).data;
+        vec4 sm = scales(hdr, g) * unpackHalf2x16(hdr.x).xyxy;
+        a0 = vec4(a0u);
+        a1 = vec4(a1u);
+        sc = sm.x;
+        mn = sm.y;
+    }
+}
+
+void decode_b(uint64_t wptr, uint g, uint q2, uint l2, out vec4 b0, out vec4 b1, out float sc, out float mn) {
+    if (TYPE == 15u) {
+        U64V u64 = U64V(wptr);
+        uint off = g >> 1u, part = g & 1u, sh = 4u * part;
+        uvec2 hw = u64.v[16u + off * 4u + q2] >> sh;
+        uvec2 l1 = u64.v[off * 8u + 4u + q2] >> sh;
+        b0 = vec4((uvec4(l1.x, l1.x >> 8u, l1.x >> 16u, l1.x >> 24u) & 15u) |
+                  ((uvec4(hw.x >> 2u, hw.x >> 10u, hw.x >> 18u, hw.x >> 26u) & 3u) << 4u));
+        b1 = vec4((uvec4(l1.y, l1.y >> 8u, l1.y >> 16u, l1.y >> 24u) & 15u) |
+                  ((uvec4(hw.y >> 2u, hw.y >> 10u, hw.y >> 18u, hw.y >> 26u) & 3u) << 4u));
+        uint sw = U32(wptr).v[48u + g];
+        int sbit = int((q2 >> 1u) * 8u);
+        float d = unpackHalf2x16(uint(U16(wptr).v[104u])).x;
+        sc = float(bitfieldExtract(int(sw), sbit + 16, 8)) * d;
+        mn = 0.0;
+    } else if (TYPE == 14u) {
+        U16 u16 = U16(wptr);
+        uint off = g >> 1u, part = g & 1u, sh = 4u * part;
+        uint hi_i = (32u + off * 8u + l2) * 2u;
+        uint lo_i = (off * 16u + l2) * 2u;
+        uint hw0 = (uint(u16.v[hi_i]) | (uint(u16.v[hi_i + 1u]) << 16u)) >> sh;
+        uint hw1 = (uint(u16.v[hi_i + 2u]) | (uint(u16.v[hi_i + 3u]) << 16u)) >> sh;
+        uint l10 = (uint(u16.v[lo_i + 16u]) | (uint(u16.v[lo_i + 17u]) << 16u)) >> sh;
+        uint l11 = (uint(u16.v[lo_i + 18u]) | (uint(u16.v[lo_i + 19u]) << 16u)) >> sh;
+        b0 = vec4((uvec4(l10, l10 >> 8u, l10 >> 16u, l10 >> 24u) & 15u) |
+                  ((uvec4(hw0 >> 2u, hw0 >> 10u, hw0 >> 18u, hw0 >> 26u) & 3u) << 4u));
+        b1 = vec4((uvec4(l11, l11 >> 8u, l11 >> 16u, l11 >> 24u) & 15u) |
+                  ((uvec4(hw1 >> 2u, hw1 >> 10u, hw1 >> 18u, hw1 >> 26u) & 3u) << 4u));
+        int sbit = int((q2 >> 1u) * 8u);
+        float d = unpackHalf2x16(uint(u16.v[104u])).x;
+        sc = float(bitfieldExtract(int(uint(u16.v[97u + 2u * g])), sbit, 8)) * d;
+        mn = 0.0;
+    } else {
+        U64V u64 = U64V(wptr);
+        uvec2 qw = u64.v[(TYPE == 13u ? 6u : 2u) + 4u * g + q2];
+        uvec4 b0u = uvec4(qw.x >> 4u, qw.x >> 12u, qw.x >> 20u, qw.x >> 28u) & 15u;
+        uvec4 b1u = uvec4(qw.y >> 4u, qw.y >> 12u, qw.y >> 20u, qw.y >> 28u) & 15u;
+        if (TYPE == 13u) {
+            uvec2 hw = u64.v[2u + q2] >> (2u * g);
+            b0u |= (uvec4(hw.x >> 1u, hw.x >> 9u, hw.x >> 17u, hw.x >> 25u) & 1u) << 4u;
+            b1u |= (uvec4(hw.y >> 1u, hw.y >> 9u, hw.y >> 17u, hw.y >> 25u) & 1u) << 4u;
+        }
+        uvec4 hdr = Header(wptr).data;
+        vec4 sm = scales(hdr, g) * unpackHalf2x16(hdr.x).xyxy;
+        b0 = vec4(b0u);
+        b1 = vec4(b1u);
+        sc = sm.z;
+        mn = sm.w;
+    }
+}
+
+void main() {
+    uint row0 = (gl_WorkGroupID.x + gl_WorkGroupID.z * 65535u) * NR;
+    if (row0 >= p.rows) return;
+    uint lane = gl_SubgroupInvocationID;
+    uint sb = lane >> 4u;
+    uint sl = lane & 15u;
+    uint g = sl >> 2u;
+    uint q2 = sl & 3u;
+    uint l2 = q2 << 1u;
+    uint blocks = p.cols >> 8u;
+    uint cols4 = p.cols >> 2u;
+    uint stride = TYPE == 12u ? 144u : TYPE == 13u ? 176u : (TYPE == 15u ? 224u : 210u);
+
+    float sums[NR][TILE];
+    float usums[DO_SWIGLU ? NR : 1][DO_SWIGLU ? TILE : 1];
+    [[unroll]] for (uint r = 0; r < NR; r++)
+        [[unroll]] for (uint j = 0; j < TILE; j++) {
+            sums[r][j] = 0.0;
+            if (DO_SWIGLU) usums[r][j] = 0.0;
+        }
+
+    for (uint b0 = 0; b0 < blocks; b0 += 4u) {
+        uint blk = b0 + sb;
+        if (blk >= blocks) break;
+        uint x_idx = blk * 64u + g * 16u + l2;
+
+        // Pass A: low 8 elements per subblock (half the live activation VGPRs).
+        vec4 x0[TILE], x1[TILE];
+        float sx[TILE];
+        [[unroll]] for (uint j = 0; j < TILE; j++) {
+            uint xb = j * cols4 + x_idx;
+            x0[j] = V(p.input_data).v[xb];
+            x1[j] = V(p.input_data).v[xb + 1u];
+            sx[j] = dot(x0[j] + x1[j], vec4(1.0));
+        }
+        [[unroll]] for (uint r = 0; r < NR; r++) {
+            uint rr = min(row0 + r, p.rows - 1u);
+            uint64_t boff = uint64_t(rr * blocks + blk) * stride;
+            vec4 w0, w1;
+            float sc, mn;
+            decode_a(p.weights + boff, g, q2, l2, w0, w1, sc, mn);
+            [[unroll]] for (uint j = 0; j < TILE; j++) {
+                float d = dot(w0, x0[j]) + dot(w1, x1[j]);
+                sums[r][j] += (TYPE >= 14u) ? (d - 32.0 * sx[j]) * sc : (d * sc - sx[j] * mn);
+            }
+            if (DO_SWIGLU) {
+                decode_a(p.ids + boff, g, q2, l2, w0, w1, sc, mn);
+                [[unroll]] for (uint j = 0; j < TILE; j++) {
+                    float d = dot(w0, x0[j]) + dot(w1, x1[j]);
+                    usums[r][j] += (TYPE >= 14u) ? (d - 32.0 * sx[j]) * sc : (d * sc - sx[j] * mn);
+                }
+            }
+        }
+
+        // Pass B: high 8 elements per subblock (reuses the same x0/x1/sx VGPRs).
+        [[unroll]] for (uint j = 0; j < TILE; j++) {
+            uint xb = j * cols4 + x_idx;
+            x0[j] = V(p.input_data).v[xb + 8u];
+            x1[j] = V(p.input_data).v[xb + 9u];
+            sx[j] = dot(x0[j] + x1[j], vec4(1.0));
+        }
+        [[unroll]] for (uint r = 0; r < NR; r++) {
+            uint rr = min(row0 + r, p.rows - 1u);
+            uint64_t boff = uint64_t(rr * blocks + blk) * stride;
+            vec4 w0, w1;
+            float sc, mn;
+            decode_b(p.weights + boff, g, q2, l2, w0, w1, sc, mn);
+            [[unroll]] for (uint j = 0; j < TILE; j++) {
+                float d = dot(w0, x0[j]) + dot(w1, x1[j]);
+                sums[r][j] += (TYPE >= 14u) ? (d - 32.0 * sx[j]) * sc : (d * sc - sx[j] * mn);
+            }
+            if (DO_SWIGLU) {
+                decode_b(p.ids + boff, g, q2, l2, w0, w1, sc, mn);
+                [[unroll]] for (uint j = 0; j < TILE; j++) {
+                    float d = dot(w0, x0[j]) + dot(w1, x1[j]);
+                    usums[r][j] += (TYPE >= 14u) ? (d - 32.0 * sx[j]) * sc : (d * sc - sx[j] * mn);
+                }
+            }
+        }
+    }
+
+    [[unroll]] for (uint r = 0; r < NR; r++) {
+        if (row0 + r >= p.rows) break;
+        [[unroll]] for (uint j = 0; j < TILE; j++) {
+            float s = subgroupAdd(sums[r][j]);
+            if (DO_SWIGLU) {
+                float u = subgroupAdd(usums[r][j]);
+                if (lane == 0u)
+                    F(p.result).v[j * p.rows + row0 + r] = (s / (1.0 + exp(-s))) * u;
+            } else {
+                if (lane == 0u) {
+                    uint idx = j * p.rows + row0 + r;
+                    F(p.result).v[idx] = s + (p.add != 0u ? F(p.result).v[idx] : 0.0);
+                }
+            }
+        }
+    }
+}

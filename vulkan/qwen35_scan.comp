@@ -3,9 +3,11 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_EXT_control_flow_attributes : require
-// Several rows share the same query, key, gate and decay. The eight-row
-// Vega path keeps two coordinates per lane per row across the entire batch.
+// Several rows share the same query, key, gate and decay. The Vega wave64
+// path runs 4 rows in parallel using 16-lane sub-groups (2 x vec4 = 8 dims/lane)
+// with 4-step DPP butterfly reductions and 128-bit coalesced state loads/stores.
 layout(local_size_x_id=1) in;
 #ifdef VEGA
 #define ROWS 8
@@ -15,19 +17,69 @@ layout(local_size_x_id=1) in;
 #define WAVE 32
 #endif
 layout(buffer_reference,std430,buffer_reference_align=4) buffer F { float v[]; };
+layout(buffer_reference,std430,buffer_reference_align=16) buffer V4 { vec4 v[]; };
 layout(push_constant) uniform Args {
-    uint64_t x,state,a,b,out_data,snap;
+    uint64_t x,state,a,b,out_data,snap0,snap1,snap2;
     uint tokens;
 } p;
+#ifdef VEGA
+float reduce16(float x) {
+    x += subgroupShuffleXor(x, 1u);
+    x += subgroupShuffleXor(x, 2u);
+    x += subgroupShuffleXor(x, 4u);
+    x += subgroupShuffleXor(x, 8u);
+    return x;
+}
+#endif
 void main(){
-    uint h=gl_WorkGroupID.y, row=128*h+gl_WorkGroupID.x*ROWS;
+    uint h=gl_WorkGroupID.y, row=128u*h+gl_WorkGroupID.x*ROWS;
     uint lane=gl_SubgroupInvocationID;
+#ifdef VEGA
+    uint rg = lane >> 4u;    // 0..3: 4 rows in parallel per wave64
+    uint sub = lane & 15u;   // 0..15: 16 lanes per row (each holds 2 x vec4 = 8 dims)
+    V4 st=V4(p.state), x4=V4(p.x);
+    uint r0 = row + rg, r1 = row + 4u + rg;
+    vec4 s0a = st.v[r0 * 32u + sub],       s0b = st.v[r0 * 32u + sub + 16u];
+    vec4 s1a = st.v[r1 * 32u + sub],       s1b = st.v[r1 * 32u + sub + 16u];
+    for(uint t=0;t<p.tokens;t++){
+        float g=F(p.a).v[t*32u+h], b=F(p.b).v[t*32u+h];
+        uint off4=t*2048u+(h&15u)*32u+sub;
+        vec4 qa=x4.v[off4],        qb=x4.v[off4+16u];
+        vec4 ka=x4.v[off4+512u],   kb=x4.v[off4+528u];
+        float v0=F(p.x).v[t*8192u+4096u+r0];
+        float v1=F(p.x).v[t*8192u+4096u+r1];
+
+        s0a *= g; s0b *= g;
+        float d0 = (v0 - reduce16(dot(s0a, ka) + dot(s0b, kb))) * b;
+        s0a += d0 * ka; s0b += d0 * kb;
+        float o0 = reduce16(dot(s0a, qa) + dot(s0b, qb));
+
+        s1a *= g; s1b *= g;
+        float d1 = (v1 - reduce16(dot(s1a, ka) + dot(s1b, kb))) * b;
+        s1a += d1 * ka; s1b += d1 * kb;
+        float o1 = reduce16(dot(s1a, qa) + dot(s1b, qb));
+
+        uint64_t snp = t==0u ? p.snap0 : (t==1u ? p.snap1 : (t==2u ? p.snap2 : 0ul));
+        if(snp!=0ul){
+            V4 sn=V4(snp);
+            sn.v[r0 * 32u + sub] = s0a;       sn.v[r0 * 32u + sub + 16u] = s0b;
+            sn.v[r1 * 32u + sub] = s1a;       sn.v[r1 * 32u + sub + 16u] = s1b;
+        }
+        if(sub==0u){
+            F(p.out_data).v[t*4096u+r0] = o0;
+            F(p.out_data).v[t*4096u+r1] = o1;
+        }
+    }
+    st.v[r0 * 32u + sub] = s0a;       st.v[r0 * 32u + sub + 16u] = s0b;
+    st.v[r1 * 32u + sub] = s1a;       st.v[r1 * 32u + sub + 16u] = s1b;
+#else
     float s[ROWS][128/WAVE];
     [[unroll]] for(uint r=0;r<ROWS;r++)
         for(uint j=0;j<128/WAVE;j++) s[r][j]=F(p.state).v[(row+r)*128+lane+j*WAVE];
     for(uint t=0;t<p.tokens;t++){
         float g=F(p.a).v[t*32+h], b=F(p.b).v[t*32+h];
         uint off=t*8192+(h%16)*128+lane;
+        uint64_t snp = t==0 ? p.snap0 : (t==1 ? p.snap1 : (t==2 ? p.snap2 : 0ul));
         [[unroll]] for(uint r=0;r<ROWS;r++){
             float pred=0;
             for(uint j=0;j<128/WAVE;j++){
@@ -40,12 +92,13 @@ void main(){
                 s[r][j]+=d*F(p.x).v[off+2048+j*WAVE];
                 o+=s[r][j]*F(p.x).v[off+j*WAVE];
             }
-            if(t==0 && p.snap!=0ul)
-                for(uint j=0;j<128/WAVE;j++) F(p.snap).v[(row+r)*128+lane+j*WAVE]=s[r][j];
+            if(snp!=0ul)
+                for(uint j=0;j<128/WAVE;j++) F(snp).v[(row+r)*128+lane+j*WAVE]=s[r][j];
             o=subgroupAdd(o);
             if(lane==0) F(p.out_data).v[t*4096+row+r]=o;
         }
     }
     [[unroll]] for(uint r=0;r<ROWS;r++)
         for(uint j=0;j<128/WAVE;j++) F(p.state).v[(row+r)*128+lane+j*WAVE]=s[r][j];
+#endif
 }

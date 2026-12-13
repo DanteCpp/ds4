@@ -4,16 +4,17 @@
 #include "../ds4.c"
 #include "backend.h"
 
-enum { NLAYERS = 32, VOCAB = 248320, MAX_BATCH = 256, OUTPUT_TILE = 32768, STAGE = 192 << 20 };
+enum { NLAYERS = 32, VOCAB = 248320, MAX_BATCH = 256, MAX_DRAFT = 3, OUTPUT_TILE = 32768, STAGE = 192 << 20 };
 typedef struct {
     ds4_tensor *t;
     size_t offset;
+    unsigned type;
 } Weight;
 typedef struct {
     Weight norm, post, gate, up, down, q, k, v, proj, qn, kn, alpha, beta, conv, decay, bias, gn;
     Weight eh, enorm, hnorm, shared_norm;
     size_t bytes;
-    addr state, history, base, snap_state, snap_history;
+    addr state, history, base, snap_state[MAX_DRAFT], snap_history[MAX_DRAFT];
 } Layer;
 typedef struct {
     ds4_gpu_tensor *buf;
@@ -22,8 +23,8 @@ typedef struct {
 } Buffer;
 static ds4_model model, predictor;
 static const char *mtp_path;
-static unsigned draft_rows;
-static addr draft_x, draft_pair, draft_ids, draft_result;
+static unsigned draft_rows, emb_type, out_type;
+static addr draft_x, draft_h, draft_pair, draft_ids, draft_result;
 static ds4_engine engine;
 static Layer layers[NLAYERS + 1];
 static Buffer buffers[NLAYERS + 8], stage[2], workspace, head, embeddings;
@@ -56,13 +57,28 @@ static void check_tensor(ds4_model *file, ds4_tensor *t, unsigned cols, unsigned
         exit(1);
     }
 }
+static size_t weight_bytes(const ds4_tensor *t, bool pad_q6k) {
+    return (pad_q6k && t->type == 14) ? (t->bytes / 210u) * 224u : t->bytes;
+}
+static void copy_weight(uint8_t *dst, const uint8_t *src, const ds4_tensor *t, bool pad_q6k) {
+    if (!pad_q6k || t->type != 14) {
+        memcpy(dst, src, t->bytes);
+        return;
+    }
+    size_t blocks = t->bytes / 210u;
+    for (size_t b = 0; b < blocks; b++) {
+        memcpy(dst + b * 224u, src + b * 210u, 210u);
+        memset(dst + b * 224u + 210u, 0, 14u);
+    }
+}
 static Weight bind_weight(unsigned i, const char *name, unsigned cols, unsigned nrows, bool quant) {
     Layer *l = &layers[i];
     ds4_model *file = i == NLAYERS ? &predictor : &model;
     ds4_tensor *t = required_tensorf(file, name, i);
     check_tensor(file, t, cols, nrows, quant);
-    Weight w = {t, l->bytes};
-    l->bytes += (t->bytes + 31) & ~(size_t)31;
+    bool pad = !streaming && t->type == 14;
+    Weight w = {t, l->bytes, pad ? 15u : (unsigned)t->type};
+    l->bytes += (weight_bytes(t, pad) + 31) & ~(size_t)31;
     return w;
 }
 
@@ -144,7 +160,7 @@ static void load_model(const char *file) {
 #undef W
 #undef F
         if (l->bytes > stage_bytes) stage_bytes = l->bytes;
-        if (l->bytes > STAGE) ds4_die("layer exceeds staging area");
+        if (streaming && l->bytes > STAGE) ds4_die("layer exceeds staging area");
     }
 }
 
@@ -155,7 +171,7 @@ static void upload(Layer *l, Buffer b) {
     ds4_model *file = l == &layers[NLAYERS] ? &predictor : &model;
     for (size_t j = 0; j < sizeof ws / sizeof *ws; j++) {
         Weight w = ws[j];
-        if (w.t) memcpy(b.host + w.offset, tensor_data(file, w.t), w.t->bytes);
+        if (w.t) copy_weight(b.host + w.offset, tensor_data(file, w.t), w.t, w.type == 15u);
     }
     l->base = b.gpu;
 }
@@ -163,36 +179,40 @@ static void prepare(void) {
     wave = q35_init();
     if (!wave) ds4_die("requires a physical Vulkan GPU with 32- or 64-lane arithmetic subgroups");
     if (!batch) batch = q35_default_batch();
-    unsigned capacity = mtp_path && batch < 2 ? 2 : batch;
-    size_t extra = mtp_path ? (60u << 20) + (size_t)context * 8192 : 0;
-    // Reuse the prompt score matrix for up to two decode rows of split KV.
-    // 16 rows cover 2 * 260 floats per 64 cached tokens, including padding.
+    unsigned capacity = mtp_path && batch < MAX_DRAFT + 1 ? MAX_DRAFT + 1 : batch;
+    // FP16 KV cache uses 32 KiB/token across 8 layers (36 KiB/token with MTP).
+    // Fused FlashAttention needs no prefill score buffer; splitKV scratch fits in ~9 MiB.
+    size_t extra = mtp_path ? (168u << 20) + (size_t)context * 4096 : 0;
     size_t scratch = 0;
     if (wave == 64 && !getenv("DS4_Q35_ONLINE"))
-        scratch = (capacity < 16 ? 16 : capacity) * 16 * ((context + 63) & ~63u) * sizeof(float);
+        scratch = (size_t)(MAX_DRAFT + 1) * 16u * ((context + 63u) / 64u) * 65u * 16u;
     if (capacity > 64) extra += (size_t)(capacity - 64) * (256u << 10);
-    workspace = allocate((72u << 20) + (size_t)context * 8 * 2048 * 4 + extra + scratch);
+    workspace = allocate((72u << 20) + (size_t)context * 8 * 2048 * 2 + extra + scratch);
     for (unsigned i = 0; i < NLAYERS + (mtp_path != NULL); i++) {
         Layer *l = &layers[i];
         if (i != NLAYERS && i % 4 != 3) {
             l->state = reserve(32 * 128 * 128 * 4);
             l->history = reserve(3 * 8192 * 4);
             if (mtp_path) {
-                l->snap_state = reserve(32 * 128 * 128 * 4);
-                l->snap_history = reserve(3 * 8192 * 4);
+                for (unsigned s = 0; s < MAX_DRAFT; s++) {
+                    l->snap_state[s] = reserve(32 * 128 * 128 * 4);
+                    l->snap_history[s] = reserve(3 * 8192 * 4);
+                }
             }
         }
         if (!streaming) upload(l, allocate(l->bytes));
     }
     // A new prompt must clear its recurrence. Causal attention overwrites
-    // every KV row before use, so avoid clearing up to 576 MiB per prompt.
+    // every KV row before use, so avoid clearing the FP16 KV cache per prompt.
     state_bytes = used;
     for (unsigned i = 0; i < NLAYERS + (mtp_path != NULL); i++) {
         if (i != NLAYERS && i % 4 != 3) continue;
-        layers[i].state = reserve(context * 1024 * 4);
-        layers[i].history = reserve(context * 1024 * 4);
+        layers[i].state = reserve(context * 1024 * 2);
+        layers[i].history = reserve(context * 1024 * 2);
     }
     if (streaming) {
+        emb_type = embedding->type;
+        out_type = output->type;
         size_t slice = OUTPUT_TILE * (output->bytes / VOCAB);
         if (stage_bytes < slice) stage_bytes = slice;
         stage[0] = allocate(stage_bytes);
@@ -200,12 +220,17 @@ static void prepare(void) {
         fprintf(stderr, "GPU staging: 2 x %.1f MiB, state and scratch %.1f MiB\n", stage_bytes / 1048576.,
                 ds4_gpu_tensor_bytes(workspace.buf) / 1048576.);
     } else {
-        head = allocate(output->bytes);
-        memcpy(head.host, tensor_data(&model, output), output->bytes);
+        bool pad_out = output->type == 14;
+        out_type = pad_out ? 15u : (unsigned)output->type;
+        head = allocate(weight_bytes(output, pad_out));
+        copy_weight(head.host, tensor_data(&model, output), output, pad_out);
         embeddings = head;
+        emb_type = out_type;
         if (embedding != output) {
-            embeddings = allocate(embedding->bytes);
-            memcpy(embeddings.host, tensor_data(&model, embedding), embedding->bytes);
+            bool pad_emb = embedding->type == 14;
+            emb_type = pad_emb ? 15u : (unsigned)embedding->type;
+            embeddings = allocate(weight_bytes(embedding, pad_emb));
+            copy_weight(embeddings.host, tensor_data(&model, embedding), embedding, pad_emb);
         }
         size_t bytes = 0;
         for (unsigned i = 1; i < nbuffers; i++) bytes += ds4_gpu_tensor_bytes(buffers[i].buf);
@@ -224,13 +249,14 @@ static void prepare(void) {
     right = reserve(capacity * ff * 4);
     if (mtp_path) {
         draft_x = reserve(capacity * width * 4);
+        draft_h = reserve(width * 4);
         draft_pair = reserve(capacity * width * 8);
         draft_ids = reserve(capacity * 4);
-        draft_result = reserve(4);
+        draft_result = reserve(MAX_DRAFT * sizeof(uint32_t));
     }
-    logits = reserve((mtp_path ? 2 : 1) * VOCAB * 4);
+    logits = reserve((mtp_path ? MAX_DRAFT + 1 : 1) * VOCAB * 4);
     partial = reserve(ARGMAX_GROUPS * sizeof(uint32_t));
-    result = reserve(2 * sizeof(uint32_t));
+    result = reserve((MAX_DRAFT + 1) * sizeof(uint32_t));
     rows = reserve(capacity * (streaming ? embedding->bytes / VOCAB : sizeof(uint32_t)));
     scale = reserve(width * 4);
     memcpy(mapped(scale), tensor_data(&model, final_norm), width * 4);
@@ -241,23 +267,32 @@ static void prepare(void) {
 #endif
 }
 static void mat(Layer *l, Weight w, addr src, addr dst, unsigned n, bool add) {
-    q35_mat((Mat){l->base + w.offset, src, dst, w.t->dim[0], w.t->dim[1], n, add, 0}, w.t->type);
+    q35_mat((Mat){l->base + w.offset, src, dst, w.t->dim[0], w.t->dim[1], n, add, 0}, w.type);
+}
+static void mat_nb(Layer *l, Weight w, addr src, addr dst, unsigned n, bool add) {
+    q35_mat_nb((Mat){l->base + w.offset, src, dst, w.t->dim[0], w.t->dim[1], n, add, 0}, w.type);
 }
 static void layer_step(unsigned i, unsigned n, addr x, unsigned pos, bool verify) {
     Layer *l = &layers[i];
     q35_op(RMS, (Op){x, l->base + l->norm.offset, norm, 0, width, 0, n}, 1);
     mat(l, l->q, norm, q, n, false);
-    mat(l, l->k, norm, k, n, false);
+    mat_nb(l, l->k, norm, k, n, false);
     if (i == NLAYERS || i % 4 == 3) {
-        mat(l, l->v, norm, l->history + pos * 4096, n, false);
+        mat_nb(l, l->v, norm, mix, n, false);
         q35_op(QUERY, (Op){q, l->base + l->qn.offset, q, 0, 256, pos, n}, 16);
-        q35_op(KEY, (Op){k, l->base + l->kn.offset, l->state, 0, 256, pos, n}, 4);
+        q35_op_nb(KEY, (Op){k, l->base + l->kn.offset, l->state, 0, 256, pos, n}, 4);
+        q35_op_nb(V_PACK, (Op){mix, 0, l->history, 0, 256, pos, n}, 4);
         q35_attention((Op){q, l->state, mix, l->history, 256, pos, n}, scores_tmp);
     } else {
-        mat(l, l->alpha, norm, alpha, n, false);
-        mat(l, l->beta, norm, beta, n, false);
-        if (verify)
-            q35_op(CONV_SNAPSHOT, (Op){q, l->history, l->snap_history, 0, 8192, 0, 1}, 8192 / wave);
+        mat_nb(l, l->alpha, norm, alpha, n, false);
+        mat_nb(l, l->beta, norm, beta, n, false);
+        if (verify) {
+            for (unsigned s = 0; s + 1 < n; s++) {
+                Op cop = {q, l->history, l->snap_history[s], 0, 8192, s, 1};
+                if (s == 0) q35_op(CONV_SNAPSHOT, cop, 8192 / (4 * wave));
+                else q35_op_nb(CONV_SNAPSHOT, cop, 8192 / (4 * wave));
+            }
+        }
         q35_gdn((Gdn){.x = q,
                       .state = l->history,
                       .a = l->base + l->conv.offset,
@@ -277,55 +312,61 @@ static void layer_step(unsigned i, unsigned n, addr x, unsigned pos, bool verify
                       .hv = 32,
                       .dim = 128},
                 32, n);
-        q35_scan((Scan){q, l->state, alpha, beta, mix, verify ? l->snap_state : 0, n});
+        q35_scan((Scan){q, l->state, alpha, beta, mix,
+                        verify && n > 1 ? l->snap_state[0] : 0,
+                        verify && n > 2 ? l->snap_state[1] : 0,
+                        verify && n > 3 ? l->snap_state[2] : 0, n});
         q35_op(GATE, (Op){mix, l->base + l->gn.offset, mix, k, 128, 0, n}, 32);
     }
     mat(l, l->proj, mix, x, n, true);
     q35_op(RMS, (Op){x, l->base + l->post.offset, norm, 0, width, 0, n}, 1);
-    mat(l, l->gate, norm, left, n, false);
-    mat(l, l->up, norm, right, n, false);
-    q35_op(SWIGLU, (Op){left, right, left, 0, ff, 0, n}, ff / wave);
+    if (l->gate.type != l->up.type ||
+        !q35_swiglu_mat((Mat){l->base + l->gate.offset, norm, left, l->gate.t->dim[0], l->gate.t->dim[1],
+                              n, 0, l->base + l->up.offset},
+                        l->gate.type)) {
+        mat(l, l->gate, norm, left, n, false);
+        mat_nb(l, l->up, norm, right, n, false);
+        q35_op(SWIGLU, (Op){left, right, left, 0, ff, 0, n}, ff / (4 * wave));
+    }
     mat(l, l->down, left, x, n, true);
 }
 
 // The predictor consumes target hidden[t] together with embedding[token[t+1]].
-// Its ninth KV cache advances only over committed tokens. No draft hidden
-// state or approximate vocabulary score can become a target prediction.
-static void mtp_step(addr hidden, addr tokens, unsigned pos, unsigned n, unsigned vocab) {
+// Its ninth KV cache advances over committed tokens; speculative draft entries
+// are overwritten causally on the next commit step.
+static void mtp_step(addr hidden, addr tokens, addr dst_x, unsigned pos, unsigned n,
+                     unsigned vocab, addr out_id, addr out_gather) {
     Layer *l = &layers[NLAYERS];
-    q35_mat((Mat){embeddings.gpu, 0, draft_x, width, n, 1, 0, tokens}, embedding->type);
-    q35_op(RMS_PAIR, (Op){draft_x, l->base + l->enorm.offset, draft_pair, 0, width, 0, n}, 1);
-    q35_op(RMS_PAIR, (Op){hidden, l->base + l->hnorm.offset, draft_pair + width * 4, 0, width, 0, n}, 1);
-    mat(l, l->eh, draft_pair, draft_x, n, false);
-    layer_step(NLAYERS, n, draft_x, pos, false);
+    q35_mat((Mat){embeddings.gpu, 0, dst_x, width, n, 1, 0, tokens}, emb_type);
+    q35_op(RMS_PAIR, (Op){dst_x, l->base + l->enorm.offset, draft_pair, 0, width, 0, n}, 1);
+    q35_op_nb(RMS_PAIR, (Op){hidden, l->base + l->hnorm.offset, draft_pair + width * 4, 0, width, 0, n}, 1);
+    mat(l, l->eh, draft_pair, dst_x, n, false);
+    layer_step(NLAYERS, n, dst_x, pos, false);
     if (!vocab) return;
-    q35_op(RMS, (Op){draft_x + (n - 1) * width * 4, l->base + l->shared_norm.offset,
+    q35_op(RMS, (Op){dst_x + (n - 1) * width * 4, l->base + l->shared_norm.offset,
                      norm, 0, width, 0, 1}, 1);
-    q35_mat((Mat){head.gpu, norm, logits, width, vocab, 1, 0, 0}, output->type);
-    // Also write a safe gather ID to the second input slot. Draft and
-    // verification then share one command buffer and a single host fence.
-    q35_select(logits, partial, draft_result, vocab, rows + 4);
+    q35_mat((Mat){head.gpu, norm, logits, width, vocab, 1, 0, 0}, out_type);
+    q35_select(logits, partial, out_id, vocab, out_gather);
 }
 
-// Keep the first row after a rejection. Future KV entries are overwritten
-// causally, but the recurrent and convolution states need physical rollback.
-static void reject_second(void) {
-    position--;
+// Roll back to the exact state after step `keep` (0 <= keep < depth) of a verify batch.
+static void rollback_to(unsigned keep, unsigned rollback_steps) {
+    position -= rollback_steps;
     for (unsigned i = 0; i < NLAYERS; i++) {
         if (i % 4 == 3) continue;
         Layer *l = &layers[i];
         addr state = l->state, history = l->history;
-        l->state = l->snap_state;
-        l->history = l->snap_history;
-        l->snap_state = state;
-        l->snap_history = history;
+        l->state = l->snap_state[keep];
+        l->history = l->snap_history[keep];
+        l->snap_state[keep] = state;
+        l->snap_history[keep] = history;
     }
 }
 
 // One outstanding batch. Copy the following layer into the other buffer
 // while this one executes, then fence before recycling the prior buffer.
 static void forward(const int *ids, unsigned n, bool predict, bool prefill) {
-    bool verify = !prefill && n == 2;
+    bool verify = !prefill && n >= 2;
     size_t stride = embedding->bytes / VOCAB;
     const uint8_t *base = streaming ? tensor_data(&model, embedding) : NULL;
     // After prefill, feed the GPU's previous winner straight into the gather.
@@ -339,7 +380,7 @@ static void forward(const int *ids, unsigned n, bool predict, bool prefill) {
     }
     if (!verify && !ds4_gpu_begin_commands()) ds4_die("cannot start Vulkan batch");
     q35_mat((Mat){streaming ? rows : embeddings.gpu, 0, x, width, n, 1, 0, streaming ? 0 : indices},
-            embedding->type);
+            emb_type);
     for (unsigned i = 0; i < NLAYERS; i++) {
         if (streaming) {
             upload(&layers[i], stage[i % 2]);
@@ -354,11 +395,11 @@ static void forward(const int *ids, unsigned n, bool predict, bool prefill) {
             if ((unsigned)ids[j + 1] >= VOCAB) ds4_die("invalid shifted token");
             ((uint32_t *)mapped(draft_ids))[j] = ids[j + 1];
         }
-        mtp_step(x, draft_ids, position, shifted, 0);
+        mtp_step(x, draft_ids, draft_x, position, shifted, 0, 0, 0);
     }
     position += n;
     if (predict) {
-        unsigned outputs = verify ? 2 : 1;
+        unsigned outputs = verify ? n : 1;
         q35_op(RMS, (Op){x + (n - outputs) * width * 4, scale, norm, 0, width, 0, outputs}, 1);
         unsigned step = streaming ? OUTPUT_TILE : VOCAB;
         if (streaming && !ds4_gpu_flush_commands()) ds4_die("final layer submission failed");
@@ -371,11 +412,11 @@ static void forward(const int *ids, unsigned n, bool predict, bool prefill) {
                 if (!ds4_gpu_synchronize()) ds4_die("output fence failed");
             }
             q35_mat((Mat){streaming ? tile.gpu : head.gpu, norm, logits + r * 4, width, len, outputs, 0, 0},
-                    output->type);
+                    out_type);
             if (r + len < VOCAB && !ds4_gpu_flush_commands()) ds4_die("output submission failed");
         }
-        q35_greedy(logits, partial, result, VOCAB);
-        if (verify) q35_greedy(logits + VOCAB * 4, partial, result + 4, VOCAB);
+        for (unsigned j = 0; j < outputs; j++)
+            q35_greedy(logits + j * VOCAB * 4, partial, result + j * 4, VOCAB);
     }
     if (!ds4_gpu_end_commands()) ds4_die("Vulkan evaluation failed");
 }
@@ -418,11 +459,12 @@ static void generate(const char *prompt, unsigned max_tokens, bool think, bool c
             last_hidden = x + (n - 1) * width * 4;
         }
         double first = seconds_now();
-        unsigned count = 0, ready = 1, tried = 0, accepted = 0;
+        unsigned count = 0, ready = 1, tried = 0, accepted = 0, depth = 1;
         uint32_t outside = 0;
         unsigned predictions = 0;
         uint64_t rng = 1;
         uint32_t *winners = mapped(result);
+        uint32_t *drafts = mtp_path ? mapped(draft_result) : NULL;
         for (;;) {
             int token = 0;
             for (unsigned j = 0; j < ready; j++) {
@@ -436,7 +478,7 @@ static void generate(const char *prompt, unsigned max_tokens, bool think, bool c
                     if (fwrite(scores, sizeof(float), VOCAB, out) != VOCAB) ds4_die("logit write failed");
                 }
                 if (token == engine.vocab.im_end_id || token == engine.vocab.endoftext_id) goto finished;
-                outside = (outside << 1) | (token >= 98304);
+                outside = (outside << 1) | (token >= 32768);
                 size_t len;
                 char *text = ds4_token_text(&engine, token, &len);
                 fwrite(text, 1, len, stdout);
@@ -445,25 +487,37 @@ static void generate(const char *prompt, unsigned max_tokens, bool think, bool c
                 if (++count >= max_tokens) goto finished;
             }
             if (mtp_path && max_tokens - count >= 2) {
-                // Expand the shortlist on two high IDs in the last 32 outputs.
-                unsigned vocab = draft_rows ? draft_rows : (outside & (outside - 1) ? VOCAB : 98304);
+                unsigned d = depth;
+                if (d > max_tokens - count - 1) d = max_tokens - count - 1;
+                // Keep a 32,768-row draft shortlist (~1.9 ms/draft); expand to full vocab only
+                // if >=12 of the last 32 emitted tokens fall outside it (e.g. non-Latin scripts).
+                unsigned vocab = draft_rows ? draft_rows : (__builtin_popcount(outside) >= 12 ? VOCAB : 32768);
                 if (!ds4_gpu_begin_commands()) ds4_die("cannot start MTP batch");
-                mtp_step(last_hidden, result, position - ready, ready, vocab);
-                forward(&token, 2, true, false);
-                uint32_t draft = *(uint32_t *)mapped(draft_result);
-                if (draft >= vocab) ds4_die("invalid MTP prediction");
-                tried++;
-                if (winners[0] == draft) {
-                    accepted++;
-                    ready = 2;
-                } else {
-                    reject_second();
-                    ready = 1;
+                mtp_step(last_hidden, result, draft_x, position - ready, ready, vocab, draft_result, rows + 4);
+                addr h_cur = draft_x + (ready - 1) * width * 4;
+                for (unsigned s = 1; s < d; s++) {
+                    addr dst_x = (s & 1u) ? draft_h : draft_x;
+                    mtp_step(h_cur, draft_result + (s - 1) * 4, dst_x, position + s - 1, 1,
+                             vocab, draft_result + s * 4, rows + (s + 1) * 4);
+                    h_cur = dst_x;
                 }
+                forward(&token, d + 1, true, false);
+                unsigned acc_k = 0;
+                for (unsigned s = 0; s < d; s++) {
+                    if (drafts[s] >= vocab) ds4_die("invalid MTP prediction");
+                    if (winners[s] == drafts[s]) acc_k++;
+                    else break;
+                }
+                tried += d;
+                accepted += acc_k;
+                if (acc_k < d) rollback_to(acc_k, d - acc_k);
+                ready = acc_k + 1;
+                if (acc_k == d && depth < MAX_DRAFT) depth++;
+                else if (acc_k < d && depth > 1) depth--;
                 last_hidden = x;
             } else {
-                // In the last step a previous pair's second token may be the input.
-                forward(streaming || ready == 2 ? &token : NULL, 1, true, false);
+                // In the last step a previous batch's final token may be the input.
+                forward(streaming || ready >= 2 ? &token : NULL, 1, true, false);
                 ready = 1;
             }
         }

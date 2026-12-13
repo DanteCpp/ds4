@@ -1792,8 +1792,8 @@ vulkan/qwen35_scan64.spv: vulkan/qwen35_scan.comp
 	$(GLSLC) --target-env=vulkan1.3 -O -DVEGA $< -o $@
 vulkan/qwen35_mixed.spv: vulkan/qwen35_gemm.comp vulkan/qwen35_quant.glsl
 	$(GLSLC) --target-env=vulkan1.3 -O -DMIXED $< -o $@
-vulkan/qwen35_mm.spv vulkan/qwen35_gemm.spv: vulkan/qwen35_quant.glsl
-ds4-qwen35: qwen35/runner.o qwen35/backend.o | vulkan/qwen35_scan64.spv vulkan/qwen35_mixed.spv vulkan/qwen35_attention.spv vulkan/qwen35_gemm.spv vulkan/qwen35_mm.spv vulkan/qwen35_ops.spv vulkan/qwen35_scan.spv vulkan/qwen_gdn.spv
+vulkan/qwen35_mm.spv vulkan/qwen35_mm4.spv vulkan/qwen35_gemm.spv: vulkan/qwen35_quant.glsl
+ds4-qwen35: qwen35/runner.o qwen35/backend.o | vulkan/qwen35_scan64.spv vulkan/qwen35_mixed.spv vulkan/qwen35_attention.spv vulkan/qwen35_gemm.spv vulkan/qwen35_mm.spv vulkan/qwen35_mm4.spv vulkan/qwen35_ops.spv vulkan/qwen35_scan.spv vulkan/qwen_gdn.spv
 	$(CC) -Wl,--gc-sections -o $@ $^ -lvulkan -lm -pthread
 .PHONY: test-qwen35
 test-qwen35: ds4-qwen35

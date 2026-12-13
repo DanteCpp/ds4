@@ -20,9 +20,11 @@ static float reference(unsigned type, const uint8_t *row, const float *x) {
 }
 
 static void run_type(unsigned type) {
-    unsigned block = type == 8 ? 34 : type == 12 ? 144 : type == 13 ? 176 : 210;
-    unsigned rb = COLS / (type == 8 ? 32 : 256) * block;
-    ds4_gpu_tensor *w = ds4_gpu_tensor_alloc(rb * ROWS);
+    unsigned raw_block = type == 8 ? 34 : type == 12 ? 144 : type == 13 ? 176 : 210;
+    unsigned gpu_block = type == 15 ? 224 : raw_block;
+    unsigned nblk = COLS / (type == 8 ? 32 : 256);
+    unsigned rb = nblk * raw_block, gb = nblk * gpu_block;
+    ds4_gpu_tensor *w = ds4_gpu_tensor_alloc(gb * ROWS);
     ds4_gpu_tensor *x = ds4_gpu_tensor_alloc(COLS * TOKENS * 4);
     ds4_gpu_tensor *y = ds4_gpu_tensor_alloc(COLS * ROWS * 4);
     if (!w || !x || !y) ds4_die("failed to allocate test tensors");
@@ -32,17 +34,25 @@ static void run_type(unsigned type) {
     if (!data || !inputs) ds4_die("failed to allocate reference tensors");
     for (unsigned i = 0; i < rb * ROWS; i++)
         data[i] = rand() & 255;
-    for (unsigned i = 0; i < rb * ROWS; i += block) {
+    for (unsigned i = 0; i < rb * ROWS; i += raw_block) {
         uint16_t scale = f32_to_f16(.0001f);
-        memcpy(data + i + (type == 14 ? 208 : 0), &scale, 2);
+        memcpy(data + i + (type >= 14 ? 208 : 0), &scale, 2);
         if (type == 12 || type == 13) memcpy(data + i + 2, &scale, 2);
     }
     for (unsigned i = 0; i < COLS * TOKENS; i++)
         inputs[i] = (rand() % 101 - 50) / 50.f;
-    memcpy(ds4_gpu_tensor_contents(w), data, rb * ROWS);
+    if (type == 15) {
+        uint8_t *dst = ds4_gpu_tensor_contents(w);
+        for (size_t b = 0; b < (size_t)nblk * ROWS; b++) {
+            memcpy(dst + b * 224, data + b * 210, 210);
+            memset(dst + b * 224 + 210, 0, 14);
+        }
+    } else {
+        memcpy(ds4_gpu_tensor_contents(w), data, rb * ROWS);
+    }
     memcpy(ds4_gpu_tensor_contents(x), inputs, COLS * TOKENS * sizeof(float));
     float worst = 0;
-    const unsigned counts[] = {1, 2, 13, 64, 77, TOKENS};
+    const unsigned counts[] = {1, 2, 3, 4, 13, 64, 77, TOKENS};
     for (unsigned trial = 0; trial < sizeof counts / sizeof *counts; trial++) {
         unsigned n = counts[trial];
         float *out = ds4_gpu_tensor_contents(y);
@@ -54,7 +64,7 @@ static void run_type(unsigned type) {
         for (unsigned j = 0; j < n; j++)
             for (unsigned i = 0; i < ROWS; i++) {
                 const uint8_t *row = data + i * rb;
-                float cpu = reference(type, row, inputs + j * COLS);
+                float cpu = reference(type == 15 ? 14 : type, row, inputs + j * COLS);
                 float diff = fabsf(cpu + (add ? 0.25f : 0.f) - out[j * ROWS + i]);
                 if (!isfinite(diff) || (n < 96 && diff > 0.0002f)) ds4_die("projection mismatch");
                 errors += (double)diff * diff;
@@ -69,6 +79,21 @@ static void run_type(unsigned type) {
             fprintf(stderr, "Wide tile relative RMS error %g\n", rel);
         }
     }
+    if (type == 12) {
+        // Also verify fused gate+up+SwiGLU on wave64 across TILE=1..4.
+        for (unsigned n = 1; n <= 4; n++) {
+            if (!q35_swiglu_mat((Mat){q35_address(w), q35_address(x), q35_address(y), COLS, ROWS, n, 0, q35_address(w)}, type))
+                break;
+            float *out = ds4_gpu_tensor_contents(y);
+            for (unsigned j = 0; j < n; j++)
+                for (unsigned i = 0; i < ROWS; i++) {
+                    float v = reference(type, data + i * rb, inputs + j * COLS);
+                    float cpu = (v / (1.f + expf(-v))) * v;
+                    float diff = fabsf(cpu - out[j * ROWS + i]);
+                    if (!isfinite(diff) || diff > 0.0002f) ds4_die("fused SwiGLU mismatch");
+                }
+        }
+    }
     uint32_t *ids = ds4_gpu_tensor_contents(x);
     for (unsigned i = 0; i < ROWS; i++) ids[i] = ROWS - 1 - i;
     q35_mat((Mat){q35_address(w), 0, q35_address(y), COLS, ROWS, 1, 0, q35_address(x)}, type);
@@ -76,11 +101,11 @@ static void run_type(unsigned type) {
     memset(inputs, 0, COLS * 4);
     for (unsigned i = 0; i < COLS; i++) {
         inputs[i] = 1;
-        float cpu = reference(type, data, inputs);
+        float cpu = reference(type == 15 ? 14 : type, data, inputs);
         if (!isfinite(out[i]) || fabsf(cpu - out[i]) > 1e-6f) ds4_die("embedding mismatch");
         inputs[i] = 0;
     }
-    const char *name = type == 8 ? "Q8_0" : type == 12 ? "Q4_K" : type == 13 ? "Q5_K" : "Q6_K";
+    const char *name = type == 8 ? "Q8_0" : type == 12 ? "Q4_K" : type == 13 ? "Q5_K" : type == 14 ? "Q6_K" : "Q6_K(aligned)";
     fprintf(stderr, "%s projection and gather passed, max dot error %g\n", name, worst);
     free(inputs);
     free(data);
@@ -117,19 +142,26 @@ static void test_greedy(void) {
     fprintf(stderr, "GPU greedy selection, ties and invalid logits passed\n");
 }
 
-// Compare both attention paths with the original causal online softmax.
-// Exercise a partially populated KV block and an incomplete query tile.
+// Compare FlashAttention prefill and multi-token splitKV with online softmax over FP16 KV.
 static void test_attention(void) {
     enum { POS = 139, N = 35, STRIDE = 192, SIZE = N * 4096 };
-    unsigned nf = N * 8192 + 2 * STRIDE * 1024 + 2 * SIZE + N * 16 * STRIDE;
-    ds4_gpu_tensor *buf = ds4_gpu_tensor_alloc(nf * 4);
+    size_t kv_bytes = (size_t)STRIDE * 1024 * 2;
+    size_t bytes = (size_t)N * 8192 * 4 + 2 * kv_bytes + 2 * SIZE * 4 + (size_t)4 * 16 * (STRIDE / 64 + 1) * 65 * 16;
+    ds4_gpu_tensor *buf = ds4_gpu_tensor_alloc(bytes);
     if (!buf) ds4_die("failed to allocate attention test");
-    float *data = ds4_gpu_tensor_contents(buf);
-    for (unsigned i = 0; i < nf; i++) data[i] = (rand() % 101 - 50) / 25.f;
-    addr q = q35_address(buf), k = q + N * 8192 * 4, v = k + STRIDE * 1024 * 4;
-    addr ref = v + STRIDE * 1024 * 4, dst = ref + SIZE * 4, scratch = dst + SIZE * 4;
-    float *expected = data + (ref - q) / 4, *actual = expected + SIZE;
-    const unsigned counts[] = {1, 2, N};
+    uint8_t *raw = ds4_gpu_tensor_contents(buf);
+    float *qdata = (float *)raw;
+    for (unsigned i = 0; i < N * 8192; i++) qdata[i] = (rand() % 101 - 50) / 25.f;
+    uint16_t *kdata = (uint16_t *)(raw + (size_t)N * 8192 * 4);
+    uint16_t *vdata = (uint16_t *)(raw + (size_t)N * 8192 * 4 + kv_bytes);
+    for (unsigned i = 0; i < STRIDE * 1024; i++) {
+        kdata[i] = f32_to_f16((rand() % 101 - 50) / 25.f);
+        vdata[i] = f32_to_f16((rand() % 101 - 50) / 25.f);
+    }
+    addr q = q35_address(buf), k = q + (size_t)N * 8192 * 4, v = k + kv_bytes;
+    addr ref = v + kv_bytes, dst = ref + SIZE * 4, scratch = dst + SIZE * 4;
+    float *expected = (float *)(raw + (ref - q)), *actual = (float *)(raw + (dst - q));
+    const unsigned counts[] = {1, 2, 3, 4, N};
     float worst = 0;
     for (unsigned i = 0; i < sizeof counts / sizeof *counts; i++) {
         unsigned n = counts[i];
@@ -141,7 +173,7 @@ static void test_attention(void) {
             worst = fmaxf(worst, diff);
         }
     }
-    fprintf(stderr, "Grouped KV attention passed, max error %g\n", worst);
+    fprintf(stderr, "Grouped FP16-KV attention passed, max error %g\n", worst);
     ds4_gpu_tensor_free(buf);
 }
 
@@ -150,7 +182,7 @@ int main(void) {
     if (!wave) return 1;
     if (wave == 64) test_attention();
     run_type(8);
-    for (unsigned type = 12; type <= 14; type++)
+    for (unsigned type = 12; type <= 15; type++)
         run_type(type);
     test_greedy();
     ds4_gpu_cleanup();

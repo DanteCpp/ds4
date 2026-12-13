@@ -39,7 +39,7 @@ keeps compiled pipelines until EOF. Responses may contain line breaks.
 Generation is greedy. The default prompt batch is 256 tokens on AMD wave64 GPUs
 with sufficient shared memory and 32 elsewhere. The default context is
 1,024 and the generation limit is 32. Use `--batch` up to 256 and `--ctx` up
-to 8,192. The FP32 attention cache consumes 64 KiB per context token across
+to 8,192. The FP16 attention cache consumes 32 KiB per context token across
 the eight attention layers. The runner rejects requests exceeding the budget.
 `--check` validates the layout and prints the prompt token IDs without GPU
 inference. `--logits FILE` creates a new file of 248,320 native FP32 values per prediction,
@@ -55,22 +55,28 @@ The new graph runs three Gated DeltaNet layers followed by one gated attention
 layer eight times. The packed matrix kernels specialize for wave width and
 weight type. The 4B model shares the output projection with the embeddings.
 
-For AMD wave64, short projections and decode use a wave per output row.
-From 24 prompt tokens the kernel shares FP32 weight and activation tiles
-across 64 rows and 64 tokens. From 96 tokens the 128 × 128 kernel pairs
-token columns and accumulates 32 products in FP16 before adding each partial
-sum to FP32 registers. This can change logits and occasionally change a greedy
-choice. For diagnostics, set `DS4_Q35_GEMM=1` for FP32 tiles or
-`DS4_Q35_GEMM=0` for the one-wave projection. Keep the same batch size
-when comparing target-only and speculative runs.
+For AMD wave64, single-token decode and 1–4 token verification use a multi-row
+factored GEMV (`qwen35_mm4`, 4 rows/wave with split low/high activation passes
+to keep high wave occupancy, plus fused `gate + up + SwiGLU` in one dispatch).
+On resident upload, Q6_K blocks (210 bytes) are zero-padded to 224 bytes for
+16-byte aligned 64-bit loads. From 24 prompt tokens the kernel shares FP32
+weight and activation tiles across 64 rows and 64 tokens. From 96 tokens the
+128 × 128 kernel pairs token columns with 64-bit aligned LDS reads and
+accumulates 32 products in FP16 before adding each partial sum to FP32
+registers. This can change logits and occasionally change a greedy choice. For
+diagnostics, set `DS4_Q35_GEMM=1` for FP32 tiles or `DS4_Q35_GEMM=0` for the
+one-wave projection. Keep the same batch size when comparing target-only and
+speculative runs.
 
-A 64-lane wave keeps eight recurrent rows in registers. Grouped attention
-shares K and V across query heads. For long prompts it computes scores in
-tiles, normalizes each causal row and multiplies by V. Decode merges online
-softmax results from 64-token KV blocks. Short contexts use online attention
-directly. The score buffer uses 128 MiB at batch 256 and context 8,192
-and is reused across all layers. `DS4_Q35_ONLINE=1` disables the new
-attention paths and their scratch allocation for comparison.
+A 64-lane wave keeps eight recurrent rows in registers using 16-lane sub-groups
+(four rows in parallel with 4-step DPP reductions and 128-bit state loads).
+Grouped attention stores K and V in FP16 and shares them across query heads.
+Long prompts use a single-pass fused FlashAttention kernel (16 tokens per
+workgroup, 16 KiB LDS, exact FP32 QK/PV math, zero intermediate score buffer).
+Decode and multi-token verification use shared-KV splitKV over 64-token FP16 KV
+blocks (~9 MiB scratch at 8,192 context). Short contexts use online attention
+directly. `DS4_Q35_ONLINE=1` disables the splitKV/FlashAttention paths and
+their scratch allocation for comparison.
 
 By default, the runner uploads all weights once, including the 9B model's
 separate embedding matrix. Vulkan buffers hold the weights, activations,
@@ -81,9 +87,10 @@ and stop checks during normal generation. The CPU handles tokenization, command
 submission and text output. On an integrated GPU, Vulkan allocations use
 shared system memory.
 
-The tested 4B and 9B files use about 2,572 and 5,356 MiB of weight buffers,
-respectively. Allow an additional 72 MiB plus 64 KiB per context token for
-state and scratch, and leave room for the driver and allocator. The runner
+The tested 4B and 9B files use about 2,625 and 5,452 MiB of resident weight
+buffers (including 224-byte aligned Q6_K padding). Allow an additional 72 MiB
+plus 32 KiB per context token for state and scratch (plus ~9 MiB splitKV
+scratch on wave64), and leave room for the driver and allocator. The runner
 fails if it cannot allocate the buffers. To opt into the smaller memory
 footprint, use `--stream-weights`.
 
@@ -93,7 +100,7 @@ usage at a bandwidth cost. The memory-mapped model still uses the OS page
 cache. If it cannot stay in RAM, each generated token may require a full
 model read from storage.
 
-## Optional one-token MTP
+## Optional adaptive multi-step MTP
 
 The two Huihui files above have 32 trunk blocks and no NextN predictor. The
 optional predictor comes from Unsloth's Qwen3.5 [4B](https://huggingface.co/unsloth/Qwen3.5-4B-MTP-GGUF)
@@ -110,21 +117,24 @@ python3 qwen35/fetch_mtp.py 4 mtp4.gguf
 
 This is an experimental combination of different checkpoints. The predictor
 uses the resident target embedding and output matrices. It pairs each target
-hidden state with the following token and maintains a separate attention cache
-from prefill onward. A single GPU submission drafts one token and verifies it
-along with the known token. Both target outputs share one read of the packed
-weights. The target evaluates the full vocabulary. Only a match with its
-greedy choice can advance the state by two tokens. On rejection the runner
-swaps in the GPU snapshots of the convolution and Gated DeltaNet state and
-rewinds the KV position.
+hidden state with the following token and maintains a separate FP16 attention
+cache from prefill onward. A single GPU submission drafts 1 to 3 speculative
+tokens adaptively (growing on full acceptance, shrinking on any rejection) and
+verifies them along with the known token in one multi-token trunk pass. All
+verified tokens share one read of the packed weights and FP16 KV cache. The
+target evaluates the full vocabulary. Only a prefix matching its greedy choices
+advances the state; on any rejection the runner swaps in the corresponding GPU
+snapshot of the convolution and Gated DeltaNet state and rewinds the KV
+position.
 
-The draft initially scores 98,304 vocabulary rows. Two generated IDs outside
-that range in the last 32 outputs switch it to the full vocabulary until
-the condition clears. To fix the draft size, set `--mtp-rows` between 1 and
-248,320. This option only affects guesses. The counters report accepted
-guesses over attempted guesses. Unpredictable output can make MTP slower.
-MTP requires resident weights. Budget about 77.4 MiB (4B) or 160 MiB (9B)
-for the predictor and another 60 MiB plus 8 KiB per context token for
+The draft initially scores 32,768 vocabulary rows (~1.9 ms/draft on Vega 8). If
+at least 12 of the last 32 emitted token IDs fall outside that range (e.g.
+non-Latin scripts), it expands to the full vocabulary until the condition
+clears. To fix the draft size, set `--mtp-rows` between 1 and 248,320. This
+option only affects guesses. The counters report accepted guesses over
+attempted guesses. Unpredictable output can make MTP slower. MTP requires
+resident weights. Budget about 78.8 MiB (4B) or 162.9 MiB (9B) for the
+predictor and another 168 MiB plus 4 KiB per context token for 3-step
 snapshots, scratch and predictor KV.
 
 On the Vega 8 test machine the default RADV device-local heap was 5.34 GiB.

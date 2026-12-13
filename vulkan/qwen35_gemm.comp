@@ -17,8 +17,105 @@ layout(constant_id=0) const uint TYPE=12;
 #define R 8
 #define C 8
 #define K 32
-#define ELEMENT float16_t
-#define PAD 2
+#define WG 256
+layout(local_size_x=WG) in;
+// 128x128 tile, WG=256 (2 WGs/CU). PAD=4 keeps every K-row 8-byte aligned so
+// 4-adjacent-row/col loads emit 4 ds_read_b64 per 32 v_pk_fma_f16 with zero bank conflicts.
+shared float16_t W[K][M+4];
+shared float16_t X[K][N+4];
+void main() {
+    uint tid=gl_LocalInvocationIndex;
+    uint row=gl_WorkGroupID.x*M, token=gl_WorkGroupID.y*N;
+    uint i=tid&15u, j=tid>>4u;
+    uint stride=TYPE==8 ? 272u : TYPE==12 ? 144u : TYPE==13 ? 176u : (TYPE==15 ? 224u : 210u);
+    uint nblk=p.cols>>8u, cols4=p.cols>>2u;
+    float acc[8][8];
+    [[unroll]] for(int r=0;r<8;r++)
+        [[unroll]] for(int c=0;c<8;c++) acc[r][c]=0.0;
+    [[dont_unroll]] for(uint k=0;k<p.cols;k+=K) {
+        uint kblk=k>>8u, kgrp=(k>>6u)&3u, ksub=(k>>3u)&7u;
+        uint koff=((k>>6u)<<4u)+ksub;
+        barrier();
+        [[unroll]] for(uint z=0;z<512u;z+=WG) {
+            uint w=(tid+z)>>2u, l=(tid+z)&3u;
+            uint src=min(row+w,p.rows-1u);
+            vec4 a,b;
+            unpack8(p.weights+uint64_t(src*nblk+kblk)*stride,kgrp,ksub+l,a,b);
+            [[unroll]] for(uint h=0;h<4;h++) {
+                W[l*4u+h][w]=float16_t(a[h]);
+                W[l*4u+h+16u][w]=float16_t(b[h]);
+            }
+        }
+        [[unroll]] for(uint z=0;z<1024u;z+=WG) {
+            uint x=(tid+z)>>3u, l=(tid+z)&7u;
+            uint src=min(token+x,p.count-1u);
+            uint off=koff+(l&3u)+((l>>2u)<<3u);
+            vec4 v=V(p.input_data).v[src*cols4+off];
+            [[unroll]] for(uint h=0;h<4;h++) X[l*4u+h][x]=float16_t(v[h]);
+        }
+        barrier();
+        f16vec2 part[8][4];
+        [[unroll]] for(int r=0;r<8;r++)
+            [[unroll]] for(int c=0;c<4;c++) part[r][c]=f16vec2(0);
+        uint t0=4u*j, r0=4u*i;
+        [[unroll]] for(uint h=0;h<K;h++) {
+            f16vec4 xv0=f16vec4(X[h][t0],X[h][t0+1u],X[h][t0+2u],X[h][t0+3u]);
+            f16vec4 xv1=f16vec4(X[h][t0+64u],X[h][t0+65u],X[h][t0+66u],X[h][t0+67u]);
+            f16vec2 x0=xv0.xy, x1=xv0.zw, x2=xv1.xy, x3=xv1.zw;
+            f16vec4 w0=f16vec4(W[h][r0],W[h][r0+1u],W[h][r0+2u],W[h][r0+3u]);
+            f16vec4 w1=f16vec4(W[h][r0+64u],W[h][r0+65u],W[h][r0+66u],W[h][r0+67u]);
+            #define FMA4(R0, WV) \
+                part[R0][0]+=WV*x0; part[R0][1]+=WV*x1; \
+                part[R0][2]+=WV*x2; part[R0][3]+=WV*x3;
+            FMA4(0, w0.x) FMA4(1, w0.y) FMA4(2, w0.z) FMA4(3, w0.w)
+            FMA4(4, w1.x) FMA4(5, w1.y) FMA4(6, w1.z) FMA4(7, w1.w)
+            #undef FMA4
+        }
+        [[unroll]] for(int r=0;r<8;r++)
+            [[unroll]] for(int c=0;c<4;c++) {
+                vec2 pv=vec2(part[r][c]);
+                acc[r][2*c]+=pv.x;
+                acc[r][2*c+1]+=pv.y;
+            }
+    }
+    uint rows4=p.rows>>2u;
+    if(row+M<=p.rows && token+N<=p.count && (p.rows&3u)==0u) {
+        V out4=V(p.result);
+        uint r0=(row>>2u)+i, r1=r0+16u;
+        uint t0=token+4u*j, t1=t0+64u;
+        if(p.add!=0u) {
+            [[unroll]] for(uint c=0;c<4;c++) {
+                uint o0=(t0+c)*rows4+r0, o1=(t0+c)*rows4+r1;
+                out4.v[o0]+=vec4(acc[0][c],acc[1][c],acc[2][c],acc[3][c]);
+                out4.v[o1]+=vec4(acc[4][c],acc[5][c],acc[6][c],acc[7][c]);
+                uint o2=(t1+c)*rows4+r0, o3=(t1+c)*rows4+r1;
+                out4.v[o2]+=vec4(acc[0][c+4],acc[1][c+4],acc[2][c+4],acc[3][c+4]);
+                out4.v[o3]+=vec4(acc[4][c+4],acc[5][c+4],acc[6][c+4],acc[7][c+4]);
+            }
+        } else {
+            [[unroll]] for(uint c=0;c<4;c++) {
+                uint o0=(t0+c)*rows4+r0, o1=(t0+c)*rows4+r1;
+                out4.v[o0]=vec4(acc[0][c],acc[1][c],acc[2][c],acc[3][c]);
+                out4.v[o1]=vec4(acc[4][c],acc[5][c],acc[6][c],acc[7][c]);
+                uint o2=(t1+c)*rows4+r0, o3=(t1+c)*rows4+r1;
+                out4.v[o2]=vec4(acc[0][c+4],acc[1][c+4],acc[2][c+4],acc[3][c+4]);
+                out4.v[o3]=vec4(acc[4][c+4],acc[5][c+4],acc[6][c+4],acc[7][c+4]);
+            }
+        }
+    } else {
+        for(uint c=0;c<8;c++) {
+            uint t=token+4u*j+(c&3u)+((c>>2u)<<6u);
+            if(t>=p.count) continue;
+            for(uint r=0;r<8;r++) {
+                uint dst=row+4u*i+(r&3u)+((r>>2u)<<6u);
+                if(dst<p.rows) {
+                    uint idx=t*p.rows+dst;
+                    F(p.result).v[idx]=acc[r][c]+(p.add!=0u ? F(p.result).v[idx] : 0.0);
+                }
+            }
+        }
+    }
+}
 #else
 #define ELEMENT float
 #define PAD 1
@@ -27,7 +124,6 @@ layout(constant_id=0) const uint TYPE=12;
 #define R 8
 #define C 4
 #define K 16
-#endif
 #define WG (M*N/(R*C))
 layout(local_size_x=WG) in;
 shared ELEMENT W[K][M+PAD];
@@ -36,17 +132,16 @@ void main() {
     uint tid=gl_LocalInvocationIndex;
     uint row=gl_WorkGroupID.x*M, token=gl_WorkGroupID.y*N;
     uint i=tid%(M/R), j=tid/(M/R);
-    uint stride=TYPE==8 ? 272 : TYPE==12 ? 144 : (TYPE==13 ? 176 : 210);
+    uint stride=TYPE==8 ? 272 : TYPE==12 ? 144 : TYPE==13 ? 176 : (TYPE==15 ? 224 : 210);
     float acc[R][C];
     [[unroll]] for(int r=0;r<R;r++)
         [[unroll]] for(int c=0;c<C;c++) acc[r][c]=0;
-    for(uint k=0;k<p.cols;k+=K) {
+    [[dont_unroll]] for(uint k=0;k<p.cols;k+=K) {
         barrier();
         [[unroll]] for(uint z=0;z<M*K/8;z+=WG) {
             uint w=(tid+z)/(K/8), l=(tid+z)%(K/8);
             uint src=min(row+w,p.rows-1);
             vec4 a,b;
-            // Match the low and high nibbles to two stripes 32 columns apart.
             unpack8(p.weights+uint64_t(src*(p.cols/256)+k/256)*stride,(k/64)&3,(k%64)/8+l,a,b);
             for(uint h=0;h<4;h++) {
                 W[l*4+h][w]=ELEMENT(a[h]);
@@ -61,40 +156,20 @@ void main() {
             for(uint h=0;h<4;h++) X[l*4+h][x]=ELEMENT(v[h]);
         }
         barrier();
-#ifdef MIXED
-        // Pair adjacent token columns for v_pk_fma_f16. Only this 32-term
-        // partial sum is FP16. Accumulate across tiles and add residuals in FP32.
-        f16vec2 part[R][C/2];
-        [[unroll]] for(int r=0;r<R;r++)
-            [[unroll]] for(int c=0;c<C/2;c++) part[r][c]=f16vec2(0);
-        [[unroll]] for(uint h=0;h<K;h++) {
-            [[unroll]] for(int r=0;r<R;r++)
-                [[unroll]] for(int c=0;c<C/2;c++) {
-                    uint t=2*(j+c*(N/C));
-                    part[r][c]+=W[h][i+r*(M/R)]*f16vec2(X[h][t],X[h][t+1]);
-                }
-        }
-        [[unroll]] for(int r=0;r<R;r++)
-            [[unroll]] for(int c=0;c<C;c++) acc[r][c]+=float(part[r][c/2][c%2]);
-#else
         [[unroll]] for(uint h=0;h<K;h++) {
             [[unroll]] for(int r=0;r<R;r++)
                 [[unroll]] for(int c=0;c<C;c++)
                     acc[r][c]+=W[h][i+r*(M/R)]*X[h][j+c*(N/C)];
         }
-#endif
     }
     [[unroll]] for(int r=0;r<R;r++)
         [[unroll]] for(int c=0;c<C;c++) {
             uint dst=row+i+r*(M/R);
-#ifdef MIXED
-            uint t=token+2*(j+(c/2)*(N/C))+c%2;
-#else
             uint t=token+j+c*(N/C);
-#endif
             if(dst<p.rows && t<p.count) {
                 uint idx=t*p.rows+dst;
                 F(p.result).v[idx]=acc[r][c]+(p.add!=0 ? F(p.result).v[idx] : 0.0);
             }
         }
 }
+#endif

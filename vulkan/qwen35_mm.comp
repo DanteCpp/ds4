@@ -20,7 +20,7 @@ void main() {
     if (p.ids!=0ul) source=Tokens(p.ids).id[row];
     uint t=gl_WorkGroupID.y*TILE;
     uint lane=gl_SubgroupInvocationID;
-    uint stride=TYPE==12 ? 144 : (TYPE==13 ? 176 : 210);
+    uint stride=TYPE==12 ? 144 : TYPE==13 ? 176 : (TYPE==15 ? 224 : 210);
     uint blocks=p.cols/256;
     float sums[TILE];
     for(uint j=0;j<TILE;j++) sums[j]=0.0;

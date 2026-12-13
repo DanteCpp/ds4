@@ -17,17 +17,20 @@ typedef struct {
     float eps;
 } Gdn;
 typedef struct {
-    addr x, state, a, b, y, snap;
+    addr x, state, a, b, y, snap0, snap1, snap2;
     uint32_t tokens;
 } Scan;
-enum { RMS, GATE, SWIGLU, QUERY, KEY, ATTN, ARGMAX, ARGMAX_FINAL, RMS_PAIR, CONV_SNAPSHOT };
+enum { RMS, GATE, SWIGLU, QUERY, KEY, ATTN, ARGMAX, ARGMAX_FINAL, RMS_PAIR, CONV_SNAPSHOT, V_PACK };
 enum { ARGMAX_GROUPS = 256 };
 
 unsigned q35_init(void);
 unsigned q35_default_batch(void);
 addr q35_address(ds4_gpu_tensor *t);
 void q35_mat(Mat p, unsigned type);
+void q35_mat_nb(Mat p, unsigned type);
+bool q35_swiglu_mat(Mat p, unsigned type);
 void q35_op(unsigned mode, Op p, unsigned groups);
+void q35_op_nb(unsigned mode, Op p, unsigned groups);
 void q35_gdn(Gdn p, unsigned groups, unsigned tokens);
 void q35_select(addr scores, addr partial, addr result, unsigned vocab, addr gather);
 static inline void q35_greedy(addr scores, addr partial, addr result, unsigned vocab) {
