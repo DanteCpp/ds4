@@ -17,6 +17,8 @@ included. Other model families and multi-device execution are not implemented
 by this backend. Qwen's disk-only and `--ngrams-in-ram` BF16 n-gram reads use
 the existing engine implementation.
 
+For the experimental dense Qwen3.5 4B and 9B text runner on Linux, see the [Qwen3.5 guide](../qwen35/README.md).
+
 ## Build and run
 
 Install a C compiler, make, Vulkan headers/loader and `glslc` (shaderc), and

@@ -146,3 +146,5 @@ __pycache__/
 /tests/test_vulkan_moe_repack
 /tests/test_qwen4_vulkan_ssd
 /vulkan/*.spv
+/ds4-qwen35
+/ds4-qwen35-test

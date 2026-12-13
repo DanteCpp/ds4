@@ -26,7 +26,9 @@ vec2 reduce_sum(vec2 v) {
     vec2 r = subgroupAdd(v);
     if (gl_SubgroupInvocationID == 0u) ssum[gl_SubgroupID] = r;
     barrier();
-    vec2 tot = ssum[0] + ssum[1] + ssum[2] + ssum[3];
+    // 128 threads form two Vega waves or four 32-wide subgroups.
+    vec2 tot = ssum[0] + ssum[1];
+    if (gl_NumSubgroups == 4u) tot = (tot + ssum[2]) + ssum[3];
     barrier();
     return tot;
 }

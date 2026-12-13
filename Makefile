@@ -833,7 +833,7 @@ cpu: ds4_cli_cpu.o ds4_server_cpu.o ds4_bench_cpu.o ds4_eval_cpu.o ds4_eval_case
 VULKAN_CFLAGS := $(filter-out -DDS4_VULKAN_BUILD,$(CFLAGS)) -DDS4_VULKAN_BUILD
 VULKAN_LDLIBS := -lvulkan -lm -pthread
 GLSLC ?= glslc
-VULKAN_SHADERS := $(wildcard vulkan/*.comp)
+VULKAN_SHADERS := $(filter-out vulkan/qwen35_%.comp,$(wildcard vulkan/*.comp))
 VULKAN_SPV := $(VULKAN_SHADERS:.comp=.spv)
 ifeq ($(VULKAN),1)
 ds4 ds4-server ds4-bench ds4-eval ds4-agent ds4_test gguf-tools/quality-testing/score_official tests/test_qwen4_prefill tests/test_qwen4_ngram_state tests/test_qwen4_vision: | $(VULKAN_SPV)
@@ -1651,6 +1651,7 @@ ds4_cpu_test_hooks.o ds4_cuda_test_hooks.o tests/test_session_state.o \
 tests/test_session_state_gpu.o: ds4_tool_text.h
 
 clean:
+	rm -f ds4-qwen35 ds4-qwen35-test qwen35/*.o
 	rm -f tests/test_qwen4_kernels_vulkan tests/test_qwen4_production_vulkan tests/test_qwen_refit tests/test_vulkan_runtime tests/test_vulkan_streaming tests/test_vulkan_moe_repack tests/test_qwen4_vulkan_ssd vulkan/*.spv
 	rm -f tests/test_mmvq_cuda tests/test_mmvq_rocm
 	rm -f tests/test_qwen4_ngrams
@@ -1779,3 +1780,17 @@ qwen4-rocm-qa-build:
 		DS4_LINK="$(HIPCC) $(ROCM_CFLAGS)" \
 		DS4_LINK_LIBS="$(ROCM_LDLIBS)" \
 		NVCC="$(HIPCC)" NVCCFLAGS="$(ROCM_CFLAGS)" CUDA_LDLIBS="$(ROCM_LDLIBS)"
+
+# Standalone experimental dense Qwen3.5 path. Keep the existing engines and
+# generated objects independent of the small-model Vulkan build.
+Q35_FLAGS := -O2 -std=gnu11 -D_GNU_SOURCE -ffunction-sections -fdata-sections -I. -Wall -Wno-unused-function
+qwen35/runner.o: qwen35/runner.c qwen35/backend.h ds4.c $(wildcard ds4*.h ds4*.inc)
+	$(CC) $(Q35_FLAGS) -DDS4_NO_GPU -c -o $@ $<
+qwen35/backend.o: qwen35/backend.c qwen35/backend.h ds4_vulkan.c $(wildcard ds4*.h) vulkan/iq2_tables.h
+	$(CC) $(Q35_FLAGS) -DDS4_VULKAN_BUILD -c -o $@ $<
+ds4-qwen35: qwen35/runner.o qwen35/backend.o | vulkan/qwen35_mm.spv vulkan/qwen35_ops.spv vulkan/qwen35_scan.spv vulkan/qwen_gdn.spv
+	$(CC) -Wl,--gc-sections -o $@ $^ -lvulkan -lm -pthread
+.PHONY: test-qwen35
+test-qwen35: ds4-qwen35
+	$(CC) $(Q35_FLAGS) -DDS4_NO_GPU -Wl,--gc-sections -o ds4-qwen35-test qwen35/test.c qwen35/backend.o $(VULKAN_LDLIBS)
+	./ds4-qwen35-test

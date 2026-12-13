@@ -1,0 +1,36 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+// Each wave keeps one recurrent row in registers over the prompt tile.
+// A Vega wave owns two coordinates per lane, a 32-wide wave owns four.
+layout(local_size_x_id=1) in;
+layout(buffer_reference,std430,buffer_reference_align=4) buffer F { float v[]; };
+layout(push_constant) uniform Args {
+    uint64_t x,state,a,b,out_data;
+    uint tokens;
+} p;
+void main(){
+    uint h=gl_WorkGroupID.y, row=128*h+gl_WorkGroupID.x;
+    uint lane=gl_SubgroupInvocationID, wave=gl_SubgroupSize;
+    float s[4];
+    for(uint j=0;j<128/wave;j++) s[j]=F(p.state).v[row*128+lane+j*wave];
+    for(uint t=0;t<p.tokens;t++){
+        float g=F(p.a).v[t*32+h], pred=0;
+        uint off=t*8192+(h%16)*128+lane;
+        for(uint j=0;j<128/wave;j++){
+            s[j]*=g;
+            pred+=s[j]*F(p.x).v[off+2048+j*wave];
+        }
+        float d=(F(p.x).v[t*8192+4096+row]-subgroupAdd(pred))*F(p.b).v[t*32+h];
+        float o=0;
+        for(uint j=0;j<128/wave;j++){
+            s[j]+=d*F(p.x).v[off+2048+j*wave];
+            o+=s[j]*F(p.x).v[off+j*wave];
+        }
+        o=subgroupAdd(o);
+        if(lane==0) F(p.out_data).v[t*4096+row]=o;
+    }
+    for(uint j=0;j<128/wave;j++) F(p.state).v[row*128+lane+j*wave]=s[j];
+}

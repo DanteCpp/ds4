@@ -1,0 +1,13 @@
+**
+!Makefile
+!LICENSE
+!ds4.c
+!*.h
+!*.inc
+!vulkan/*.comp
+!vulkan/*.glsl
+!qwen35/runner.c
+!qwen35/backend.c
+!qwen35/*.h
+!ds4_vulkan.c
+!vulkan/iq2_tables.h

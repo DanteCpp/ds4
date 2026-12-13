@@ -1,0 +1,29 @@
+#pragma once
+#include "ds4_gpu.h"
+
+typedef uint64_t addr;
+typedef struct {
+    addr w, x, y;
+    uint32_t cols, rows, count, add;
+} Mat;
+typedef struct {
+    addr x, w, y, z;
+    uint32_t width, pos, count;
+} Op;
+typedef struct {
+    addr x, state, a, b, y, snap, snap2;
+    uint32_t mode, tokens, hk, hv, dim, kernel, s1, s2;
+    float eps;
+} Gdn;
+typedef struct {
+    addr x, state, a, b, y;
+    uint32_t tokens;
+} Scan;
+enum { RMS, GATE, SWIGLU, QUERY, KEY, ATTN };
+
+unsigned q35_init(void);
+addr q35_address(ds4_gpu_tensor *t);
+void q35_mat(Mat p, unsigned type);
+void q35_op(unsigned mode, Op p, unsigned groups);
+void q35_gdn(Gdn p, unsigned groups, unsigned tokens);
+void q35_scan(Scan p);

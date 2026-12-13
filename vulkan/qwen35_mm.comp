@@ -1,0 +1,95 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// One native wave per output row. Decode packed K blocks in registers and
+// reuse eight weights per lane across up to eight prompt columns.
+layout(local_size_x_id=1) in;
+layout(constant_id=0) const uint TYPE=12;
+layout(constant_id=2) const uint TILE=1;
+layout(buffer_reference,std430,buffer_reference_align=1) readonly buffer Bytes { uint8_t b[]; };
+layout(buffer_reference,std430,buffer_reference_align=4) buffer F { float v[]; };
+layout(buffer_reference,std430,buffer_reference_align=16) buffer V { vec4 v[]; };
+layout(buffer_reference,std430,buffer_reference_align=2) readonly buffer Packed { u8vec4 b[]; };
+layout(push_constant) uniform Args {
+    uint64_t weights, input_data, result;
+    uint cols, rows, count, add;
+} p;
+
+uint byteAt(Bytes w, uint i) { return uint(w.b[i]); }
+float halfAt(Bytes w, uint i) {
+    return unpackHalf2x16(byteAt(w,i) | (byteAt(w,i+1)<<8)).x;
+}
+vec2 scales(Bytes w, uint g) {
+    if (g<4) return vec2(byteAt(w,4+g)&63, byteAt(w,8+g)&63);
+    uint both=byteAt(w,8+g);
+    return vec2((both&15) | ((byteAt(w,g)>>6)<<4),
+                (both>>4) | ((byteAt(w,4+g)>>6)<<4));
+}
+// Consecutive lanes cover 32 columns of a quantization group. The high
+// nibble covers the next 32. Q6_K stores the two groups 32 bytes apart.
+void unpack8(uint64_t ptr,uint group,uint lane,out vec4 low,out vec4 high) {
+    Bytes w=Bytes(ptr);
+    Packed packed=Packed(ptr);
+    if(TYPE==14) {
+        uint off=group>>1, part=group&1;
+        uvec4 hi=uvec4(packed.b[32+off*8+lane])>>(4*part);
+        uint lo=off*16+lane;
+        uvec4 a=((uvec4(packed.b[lo])>>(4*part))&15) | ((hi&3)<<4);
+        uvec4 b=((uvec4(packed.b[lo+8])>>(4*part))&15) | (((hi>>2)&3)<<4);
+        uint s=192+4*group+lane/4;
+        float d=halfAt(w,208);
+        low=(vec4(a)-32.0)*(float(int(byteAt(w,s)^128u)-128)*d);
+        high=(vec4(b)-32.0)*(float(int(byteAt(w,s+2)^128u)-128)*d);
+    } else {
+        uvec4 q=uvec4(packed.b[(TYPE==13 ? 12u : 4u)+8*group+lane]);
+        uvec4 a=q&15, b=q>>4;
+        if(TYPE==13) {
+            uvec4 hi=uvec4(packed.b[4+lane])>>(2*group);
+            a|=(hi&1)<<4;
+            b|=((hi>>1)&1)<<4;
+        }
+        vec2 s=scales(w,group*2), r=scales(w,group*2+1);
+        float d=halfAt(w,0), m=halfAt(w,2);
+        low=vec4(a)*(s.x*d)-s.y*m;
+        high=vec4(b)*(r.x*d)-r.y*m;
+    }
+}
+void main() {
+    uint row=gl_WorkGroupID.x+gl_WorkGroupID.z*65535u;
+    if (row>=p.rows) return;
+    uint t=gl_WorkGroupID.y*TILE;
+    uint lane=gl_SubgroupInvocationID;
+    uint stride=TYPE==12 ? 144 : (TYPE==13 ? 176 : 210);
+    uint blocks=p.cols/256;
+    float sums[TILE];
+    for(uint j=0;j<TILE;j++) sums[j]=0.0;
+    for(uint i=lane;i<p.cols/8;i+=gl_SubgroupSize) {
+        uint g=(i>>3)&3, k=(i>>5)*64+16*g+(i&7);
+        vec4 a,b;
+        unpack8(p.weights+uint64_t(row*blocks+(i>>5))*stride,g,i&7,a,b);
+        if(p.input_data==0ul) {
+            V(p.result).v[row*(p.cols/4)+k]=a;
+            V(p.result).v[row*(p.cols/4)+k+8]=b;
+        } else {
+            for(uint j=0;j<TILE;j++) {
+                if(t+j>=p.count) break;
+                uint x=(t+j)*(p.cols/4)+k;
+                sums[j]+=dot(a,V(p.input_data).v[x])+dot(b,V(p.input_data).v[x+8]);
+            }
+        }
+    }
+    if (p.input_data!=0ul) {
+        for(uint j=0;j<TILE;j++) {
+            if(t+j>=p.count) break;
+            float s=subgroupAdd(sums[j]);
+            if (lane==0) {
+                uint idx=(t+j)*p.rows+row;
+                F(p.result).v[idx]=s+(p.add!=0 ? F(p.result).v[idx] : 0.0);
+            }
+        }
+    }
+}
