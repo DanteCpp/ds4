@@ -5,6 +5,7 @@ typedef uint64_t addr;
 typedef struct {
     addr w, x, y;
     uint32_t cols, rows, count, add;
+    addr ids;
 } Mat;
 typedef struct {
     addr x, w, y, z;
@@ -19,11 +20,13 @@ typedef struct {
     addr x, state, a, b, y;
     uint32_t tokens;
 } Scan;
-enum { RMS, GATE, SWIGLU, QUERY, KEY, ATTN };
+enum { RMS, GATE, SWIGLU, QUERY, KEY, ATTN, ARGMAX, ARGMAX_FINAL };
+enum { ARGMAX_GROUPS = 256 };
 
 unsigned q35_init(void);
 addr q35_address(ds4_gpu_tensor *t);
 void q35_mat(Mat p, unsigned type);
 void q35_op(unsigned mode, Op p, unsigned groups);
 void q35_gdn(Gdn p, unsigned groups, unsigned tokens);
+void q35_greedy(addr scores, addr partial, addr result, unsigned vocab);
 void q35_scan(Scan p);

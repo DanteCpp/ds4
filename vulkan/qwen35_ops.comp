@@ -7,6 +7,7 @@
 layout(local_size_x_id=1) in;
 layout(constant_id=0) const uint OP=0;
 layout(buffer_reference,std430,buffer_reference_align=4) buffer F { float v[]; };
+layout(buffer_reference,std430,buffer_reference_align=4) buffer Tokens { uint id[]; };
 layout(push_constant) uniform Args {
     uint64_t x,w,y,z;
     uint width, pos, count;
@@ -65,5 +66,26 @@ void main() {
             uint i=lane+j*wave;
             y.v[(t*16+h)*256+i]=acc[j]/sum*sigmoid(x.v[q+256+i]);
         }
+    } else if(OP==6 || OP==7) {
+        // Reduce the vocabulary, then the winning IDs. Keep the lowest ID
+        // on a tie. Propagate any nonfinite score through the width sentinel.
+        uint winner=p.width, bad=0;
+        float best=uintBitsToFloat(0xff800000u);
+        uint n=OP==6 ? p.width : p.pos;
+        for(uint i=h*wave+lane;i<n;i+=gl_NumWorkGroups.x*wave) {
+            uint id=i;
+            if(OP==7) id=Tokens(p.w).id[i];
+            if(id>=p.width) { bad=1; continue; }
+            float score=x.v[id];
+            if(isnan(score) || isinf(score)) bad=1;
+            if(score>best || (score==best && id<winner)) {
+                best=score;
+                winner=id;
+            }
+        }
+        float top=subgroupMax(best);
+        uint token=subgroupMin(best==top ? winner : p.width);
+        bad=subgroupOr(bad);
+        if(lane==0) Tokens(p.y).id[h]=bad!=0 ? p.width : token;
     }
 }

@@ -43,3 +43,8 @@ void q35_scan(Scan p) {
     uint32_t spec[] = {0, g_vk.subgroup.subgroupSize, 0};
     launch("qwen35_scan", &p, sizeof p, 128, 32, 1, spec);
 }
+
+void q35_greedy(addr scores, addr partial, addr result, unsigned vocab) {
+    q35_op(ARGMAX, (Op){scores, 0, partial, 0, vocab, 0, 1}, ARGMAX_GROUPS);
+    q35_op(ARGMAX_FINAL, (Op){scores, partial, result, 0, vocab, ARGMAX_GROUPS, 1}, 1);
+}

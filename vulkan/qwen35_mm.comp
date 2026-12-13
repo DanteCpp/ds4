@@ -14,20 +14,28 @@ layout(buffer_reference,std430,buffer_reference_align=1) readonly buffer Bytes {
 layout(buffer_reference,std430,buffer_reference_align=4) buffer F { float v[]; };
 layout(buffer_reference,std430,buffer_reference_align=16) buffer V { vec4 v[]; };
 layout(buffer_reference,std430,buffer_reference_align=2) readonly buffer Packed { u8vec4 b[]; };
+layout(buffer_reference,std430,buffer_reference_align=4) readonly buffer Tokens { uint id[]; };
 layout(push_constant) uniform Args {
     uint64_t weights, input_data, result;
     uint cols, rows, count, add;
+    uint64_t ids;
 } p;
 
 uint byteAt(Bytes w, uint i) { return uint(w.b[i]); }
 float halfAt(Bytes w, uint i) {
     return unpackHalf2x16(byteAt(w,i) | (byteAt(w,i+1)<<8)).x;
 }
-vec2 scales(Bytes w, uint g) {
-    if (g<4) return vec2(byteAt(w,4+g)&63, byteAt(w,8+g)&63);
-    uint both=byteAt(w,8+g);
-    return vec2((both&15) | ((byteAt(w,g)>>6)<<4),
-                (both>>4) | ((byteAt(w,4+g)>>6)<<4));
+// Q4_K and Q5_K have a 16-byte aligned header. Load it in one vector
+// and unpack two adjacent scales and minimums together.
+layout(buffer_reference,std430,buffer_reference_align=16) readonly buffer Header { uvec4 data; };
+vec4 scales(uvec4 header, uint group) {
+    uvec3 words=header.yzw >> (16*(group&1));
+    uvec2 pair=words.xy & 0x3f3fu;
+    if(group>=2) {
+        uvec2 lo=uvec2(words.z,words.z>>4) & 0x0f0fu;
+        pair=lo | ((words.xy>>2) & 0x3030u);
+    }
+    return vec4(pair & 255u,(pair>>8) & 255u);
 }
 // Consecutive lanes cover 32 columns of a quantization group. The high
 // nibble covers the next 32. Q6_K stores the two groups 32 bytes apart.
@@ -52,15 +60,17 @@ void unpack8(uint64_t ptr,uint group,uint lane,out vec4 low,out vec4 high) {
             a|=(hi&1)<<4;
             b|=((hi>>1)&1)<<4;
         }
-        vec2 s=scales(w,group*2), r=scales(w,group*2+1);
-        float d=halfAt(w,0), m=halfAt(w,2);
-        low=vec4(a)*(s.x*d)-s.y*m;
-        high=vec4(b)*(r.x*d)-r.y*m;
+        uvec4 header=Header(ptr).data;
+        vec4 sm=scales(header,group)*unpackHalf2x16(header.x).xyxy;
+        low=vec4(a)*sm.x-sm.y;
+        high=vec4(b)*sm.z-sm.w;
     }
 }
 void main() {
     uint row=gl_WorkGroupID.x+gl_WorkGroupID.z*65535u;
     if (row>=p.rows) return;
+    uint source=row;
+    if (p.ids!=0ul) source=Tokens(p.ids).id[row];
     uint t=gl_WorkGroupID.y*TILE;
     uint lane=gl_SubgroupInvocationID;
     uint stride=TYPE==12 ? 144 : (TYPE==13 ? 176 : 210);
@@ -70,7 +80,7 @@ void main() {
     for(uint i=lane;i<p.cols/8;i+=gl_SubgroupSize) {
         uint g=(i>>3)&3, k=(i>>5)*64+16*g+(i&7);
         vec4 a,b;
-        unpack8(p.weights+uint64_t(row*blocks+(i>>5))*stride,g,i&7,a,b);
+        unpack8(p.weights+uint64_t(source*blocks+(i>>5))*stride,g,i&7,a,b);
         if(p.input_data==0ul) {
             V(p.result).v[row*(p.cols/4)+k]=a;
             V(p.result).v[row*(p.cols/4)+k+8]=b;

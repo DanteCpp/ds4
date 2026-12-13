@@ -19,6 +19,10 @@ for mode in incremental streamed; do
     cmp "$work/resident.txt" "$work/$mode.txt"
     cmp "$work/resident" "$work/$mode"
 done
+# A second request in one process must see no state from the first.
+printf '%s\n' "$prompt" "$prompt" | "$runner" -m "$file" --stdin -n 16 --logits "$work/warm" > "$work/warm.txt"
+cat "$work/resident" "$work/resident" | cmp - "$work/warm"
+cat "$work/resident.txt" "$work/resident.txt" | cmp - "$work/warm.txt"
 if "$runner" -m "$file" -p "$prompt" --check --ctx 8 2>"$work/err"; then
     echo "oversized prompt accepted" >&2
     exit 1

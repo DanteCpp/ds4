@@ -22,12 +22,12 @@ typedef struct {
 static ds4_model model;
 static ds4_engine engine;
 static Layer layers[NLAYERS];
-static Buffer buffers[NLAYERS + 8], stage[2], workspace, head;
+static Buffer buffers[NLAYERS + 8], stage[2], workspace, head, embeddings;
 static unsigned nbuffers, width, ff, wave, context, batch, position;
 static bool streaming;
 static ds4_tensor *embedding, *output, *final_norm;
-static addr x, norm, q, k, mix, alpha, beta, left, right, logits, rows, scale;
-static size_t used, stage_bytes;
+static addr x, norm, q, k, mix, alpha, beta, left, right, logits, rows, scale, partial, result;
+static size_t used, state_bytes, stage_bytes;
 
 static Buffer allocate(size_t bytes) {
     ds4_gpu_tensor *t = ds4_gpu_tensor_alloc(bytes);
@@ -149,7 +149,6 @@ static void prepare(void) {
     wave = q35_init();
     if (!wave) ds4_die("requires a physical Vulkan GPU with 32- or 64-lane arithmetic subgroups");
     workspace = allocate((72u << 20) + (size_t)context * 8 * 2048 * 4);
-    memset(workspace.host, 0, ds4_gpu_tensor_bytes(workspace.buf));
     for (unsigned i = 0; i < NLAYERS; i++) {
         Layer *l = &layers[i];
         if (i % 4 == 3) {
@@ -161,6 +160,7 @@ static void prepare(void) {
         }
         if (!streaming) upload(l, allocate(l->bytes));
     }
+    state_bytes = used;
     if (streaming) {
         size_t slice = OUTPUT_TILE * (output->bytes / VOCAB);
         if (stage_bytes < slice) stage_bytes = slice;
@@ -171,6 +171,15 @@ static void prepare(void) {
     } else {
         head = allocate(output->bytes);
         memcpy(head.host, tensor_data(&model, output), output->bytes);
+        embeddings = head;
+        if (embedding != output) {
+            embeddings = allocate(embedding->bytes);
+            memcpy(embeddings.host, tensor_data(&model, embedding), embedding->bytes);
+        }
+        size_t bytes = 0;
+        for (unsigned i = 1; i < nbuffers; i++) bytes += ds4_gpu_tensor_bytes(buffers[i].buf);
+        fprintf(stderr, "GPU resident: %.1f MiB weights, %.1f MiB state and scratch\n",
+                bytes / 1048576., ds4_gpu_tensor_bytes(workspace.buf) / 1048576.);
     }
     x = reserve(batch * width * 4);
     norm = reserve(batch * width * 4);
@@ -182,12 +191,18 @@ static void prepare(void) {
     left = reserve(batch * ff * 4);
     right = reserve(batch * ff * 4);
     logits = reserve(VOCAB * 4);
-    rows = reserve(batch * embedding->bytes / VOCAB);
+    partial = reserve(ARGMAX_GROUPS * sizeof(uint32_t));
+    result = reserve(sizeof(uint32_t));
+    rows = reserve(batch * (streaming ? embedding->bytes / VOCAB : sizeof(uint32_t)));
     scale = reserve(width * 4);
     memcpy(mapped(scale), tensor_data(&model, final_norm), width * 4);
+#ifdef MADV_DONTNEED
+    // Release file-backed pages after upload. The vocabulary still uses the mapping.
+    if (!streaming) madvise((void *)model.map, model.size, MADV_DONTNEED);
+#endif
 }
 static void mat(Layer *l, Weight w, addr src, addr dst, unsigned n, bool add) {
-    q35_mat((Mat){l->base + w.offset, src, dst, w.t->dim[0], w.t->dim[1], n, add}, w.t->type);
+    q35_mat((Mat){l->base + w.offset, src, dst, w.t->dim[0], w.t->dim[1], n, add, 0}, w.t->type);
 }
 static void layer_step(unsigned i, unsigned n) {
     Layer *l = &layers[i];
@@ -236,13 +251,19 @@ static void layer_step(unsigned i, unsigned n) {
 // while this one executes, then fence before recycling the prior buffer.
 static void forward(const int *ids, unsigned n, bool predict) {
     size_t stride = embedding->bytes / VOCAB;
-    const uint8_t *base = tensor_data(&model, embedding);
-    for (unsigned t = 0; t < n; t++) {
+    const uint8_t *base = streaming ? tensor_data(&model, embedding) : NULL;
+    // After prefill, feed the GPU's previous winner straight into the gather.
+    addr indices = ids ? rows : result;
+    for (unsigned t = 0; ids && t < n; t++) {
         if ((unsigned)ids[t] >= VOCAB) ds4_die("invalid token");
-        memcpy((uint8_t *)mapped(rows) + t * stride, base + ids[t] * stride, stride);
+        if (streaming)
+            memcpy((uint8_t *)mapped(rows) + t * stride, base + ids[t] * stride, stride);
+        else
+            ((uint32_t *)mapped(rows))[t] = ids[t];
     }
     if (!ds4_gpu_begin_commands()) ds4_die("cannot start Vulkan batch");
-    q35_mat((Mat){rows, 0, x, width, n, 1, 0}, embedding->type);
+    q35_mat((Mat){streaming ? rows : embeddings.gpu, 0, x, width, n, 1, 0, streaming ? 0 : indices},
+            embedding->type);
     for (unsigned i = 0; i < NLAYERS; i++) {
         if (streaming) {
             upload(&layers[i], stage[i % 2]);
@@ -264,10 +285,11 @@ static void forward(const int *ids, unsigned n, bool predict) {
                 memcpy(tile.host, (const uint8_t *)tensor_data(&model, output) + r * rb, len * rb);
                 if (!ds4_gpu_synchronize()) ds4_die("output fence failed");
             }
-            q35_mat((Mat){streaming ? tile.gpu : head.gpu, norm, logits + r * 4, width, len, 1, 0},
+            q35_mat((Mat){streaming ? tile.gpu : head.gpu, norm, logits + r * 4, width, len, 1, 0, 0},
                     output->type);
             if (r + len < VOCAB && !ds4_gpu_flush_commands()) ds4_die("output submission failed");
         }
+        q35_greedy(logits, partial, result, VOCAB);
     }
     if (!ds4_gpu_end_commands()) ds4_die("Vulkan evaluation failed");
 }
@@ -283,14 +305,71 @@ static unsigned number(const char *s, unsigned max) {
     if (*end || !count || count > max) ds4_die("invalid positive integer or value too large");
     return count;
 }
+static void generate(const char *prompt, unsigned max_tokens, bool think, bool check, FILE *out) {
+    ds4_tokens ids = {0};
+    encode_chat_prompt(&engine.vocab, NULL, prompt, think ? DS4_THINK_HIGH : DS4_THINK_NONE, &ids);
+    if ((unsigned)ids.len + max_tokens > context) ds4_die("prompt and generation exceed --ctx");
+    fprintf(stderr, "Qwen3.5 %s, %d prompt tokens, %u context, %s weights\n", width == 2560 ? "4B" : "9B",
+            ids.len, context, streaming ? "streamed" : "resident");
+    if (check || out) {
+        fprintf(stderr, "tokens:");
+        for (int i = 0; i < ids.len; i++)
+            fprintf(stderr, " %d", ids.v[i]);
+        fputc('\n', stderr);
+    }
+    if (!check) {
+        bool cold = !nbuffers;
+        if (cold) prepare();
+        position = 0;
+        if (!ds4_gpu_tensor_fill_f32(workspace.buf, 0.f, state_bytes / 4))
+            ds4_die("failed to reset recurrent state and KV cache");
+        double begin = seconds_now();
+        while (position < (unsigned)ids.len) {
+            unsigned n = ids.len - position;
+            if (n > batch) n = batch;
+            forward(ids.v + position, n, position + n == (unsigned)ids.len);
+        }
+        double first = seconds_now();
+        float *scores = mapped(logits);
+        unsigned count = 0;
+        uint64_t rng = 1;
+        for (;;) {
+            int token = *(uint32_t *)mapped(result);
+            if ((unsigned)token >= VOCAB) ds4_die("nonfinite logits");
+            if (out) {
+                if (token != ds4_sample_logits(scores, VOCAB, 0, 1, 1, 0, &rng))
+                    ds4_die("GPU and CPU greedy selection disagree");
+                if (fwrite(scores, sizeof(float), VOCAB, out) != VOCAB) ds4_die("logit write failed");
+            }
+            if (token == engine.vocab.im_end_id || token == engine.vocab.endoftext_id) break;
+            size_t len;
+            char *text = ds4_token_text(&engine, token, &len);
+            fwrite(text, 1, len, stdout);
+            fflush(stdout);
+            free(text);
+            if (++count >= max_tokens) break;
+            forward(streaming ? &token : NULL, 1, true);
+        }
+        double end = seconds_now();
+        putchar('\n');
+        fflush(stdout);
+        fprintf(stderr, "prefill %.2f t/s (%s pipelines), decode %u steps in %.3f s",
+                ids.len / (first - begin), cold ? "cold" : "warm", position - ids.len, end - first);
+        if (position > (unsigned)ids.len)
+            fprintf(stderr, " (%.2f t/s)", (position - ids.len) / (end - first));
+        fputc('\n', stderr);
+    }
+    ds4_tokens_free(&ids);
+}
+
 static void usage(void) {
-    fprintf(stderr, "usage: ds4-qwen35 -m MODEL -p PROMPT [-n N] [--stream-weights] [--think] "
+    fprintf(stderr, "usage: ds4-qwen35 -m MODEL (-p PROMPT | --stdin) [-n N] [--stream-weights] [--think] "
                     "[--batch 1..64] [--ctx 1..8192] [--logits FILE] [--check]\n");
 }
 int main(int argc, char **argv) {
     const char *path = NULL, *prompt = NULL, *dump = NULL;
     unsigned max_tokens = 32;
-    bool think = false, check = false;
+    bool think = false, check = false, lines = false;
     context = 1024;
     batch = 32;
     for (int i = 1; i < argc; i++) {
@@ -299,6 +378,8 @@ int main(int argc, char **argv) {
             streaming = true;
         else if (!strcmp(a, "--think"))
             think = true;
+        else if (!strcmp(a, "--stdin"))
+            lines = true;
         else if (!strcmp(a, "--check"))
             check = true;
         else if (!strcmp(a, "--help")) {
@@ -324,64 +405,32 @@ int main(int argc, char **argv) {
             return 2;
         }
     }
-    if (!path || !prompt) {
+    if (!path || lines == (prompt != NULL)) {
         usage();
         return 2;
     }
     load_model(path);
-    ds4_tokens ids = {0};
-    encode_chat_prompt(&engine.vocab, NULL, prompt, think ? DS4_THINK_HIGH : DS4_THINK_NONE, &ids);
-    if ((unsigned)ids.len + max_tokens > context) ds4_die("prompt and generation exceed --ctx");
-    fprintf(stderr, "Qwen3.5 %s, %d prompt tokens, %u context, %s weights\n", width == 2560 ? "4B" : "9B",
-            ids.len, context, streaming ? "streamed" : "resident");
-    if (check || dump) {
-        fprintf(stderr, "tokens:");
-        for (int i = 0; i < ids.len; i++)
-            fprintf(stderr, " %d", ids.v[i]);
-        fputc('\n', stderr);
+    // Never truncate an existing GGUF or a previous comparison dump.
+    FILE *out = dump && !check ? fopen(dump, "wbx") : NULL;
+    if (dump && !check && !out) ds4_die_errno("cannot create logits file", dump);
+    if (lines) {
+        char *line = NULL;
+        size_t capacity = 0;
+        while (getline(&line, &capacity, stdin) >= 0) {
+            line[strcspn(line, "\r\n")] = 0;
+            generate(line, max_tokens, think, check, out);
+        }
+        free(line);
+        if (ferror(stdin)) ds4_die("cannot read prompts");
+    } else {
+        generate(prompt, max_tokens, think, check, out);
     }
-    if (!check) {
-        // Never truncate an existing GGUF or a previous comparison dump.
-        FILE *out = dump ? fopen(dump, "wbx") : NULL;
-        if (dump && !out) ds4_die_errno("cannot create logits file", dump);
-        prepare();
-        double begin = seconds_now();
-        while (position < (unsigned)ids.len) {
-            unsigned n = ids.len - position;
-            if (n > batch) n = batch;
-            forward(ids.v + position, n, position + n == (unsigned)ids.len);
-        }
-        double first = seconds_now();
-        float *scores = mapped(logits);
-        unsigned count = 0;
-        uint64_t rng = 1;
-        for (;;) {
-            for (unsigned j = 0; j < VOCAB; j++)
-                if (!isfinite(scores[j])) ds4_die("nonfinite logits");
-            if (out && fwrite(scores, sizeof(float), VOCAB, out) != VOCAB) ds4_die("logit write failed");
-            int token = ds4_sample_logits(scores, VOCAB, 0, 1, 1, 0, &rng);
-            if (token == engine.vocab.im_end_id || token == engine.vocab.endoftext_id) break;
-            size_t len;
-            char *text = ds4_token_text(&engine, token, &len);
-            fwrite(text, 1, len, stdout);
-            fflush(stdout);
-            free(text);
-            if (++count >= max_tokens) break;
-            forward(&token, 1, true);
-        }
-        double end = seconds_now();
-        if (out && fclose(out)) ds4_die("cannot flush logits");
-        putchar('\n');
-        fprintf(stderr, "prefill %.2f t/s (includes cold pipelines), decode %u steps in %.3f s",
-                ids.len / (first - begin), position - ids.len, end - first);
-        if (position > (unsigned)ids.len)
-            fprintf(stderr, " (%.2f t/s)", (position - ids.len) / (end - first));
-        fputc('\n', stderr);
+    if (out && fclose(out)) ds4_die("cannot flush logits");
+    if (nbuffers) {
         while (nbuffers)
             ds4_gpu_tensor_free(buffers[--nbuffers].buf);
         ds4_gpu_cleanup();
     }
-    ds4_tokens_free(&ids);
     vocab_free(&engine.vocab);
     model_close(&model);
     return 0;
