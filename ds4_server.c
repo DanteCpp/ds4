@@ -10271,6 +10271,7 @@ struct server {
     bool qwen4_batch_mtp;
     bool model_stopping;
     int decode_pending;
+    int spec_decode_waiting;
     int active_generations;
     int mixed_prefill_quantum;
     int idle_prefill_quantum;   /* V4.1: the engine's prefill cap, wide chunks while nothing generates */
@@ -12490,7 +12491,7 @@ static bool server_prefill_enter(server *s, server_slot *slot) {
     slot->prefill_waiting = true;
     pthread_cond_broadcast(&s->model_cv);
     while (!g_stop_requested && !slot_job_cancelled(slot) &&
-           (s->model_busy || s->decode_pending > 0 ||
+           (s->model_busy || s->decode_pending > 0 || s->spec_decode_waiting > 0 ||
             server_next_prefill_slot_locked(s) != slot->id)) {
         pthread_cond_wait(&s->model_cv, &s->model_mu);
     }
@@ -13371,6 +13372,49 @@ static int server_eval_tokens(server *s, server_slot *slot, int token,
     return rc;
 }
 
+static int server_eval_qwen35_speculative(
+        server *s, server_slot *slot, int token, int remaining, int eos_token,
+        bool ignore_eos, ds4_think_mode think_mode,
+        float temperature, int top_k, float top_p, float min_p, uint64_t *rng,
+        int *toks, int toks_cap, char *err, size_t errlen) {
+    if (s->batched_mode) {
+        pthread_mutex_lock(&s->model_mu);
+        s->spec_decode_waiting++;
+        while (!g_stop_requested && !slot_job_cancelled(slot) && s->model_busy) {
+            pthread_cond_wait(&s->model_cv, &s->model_mu);
+        }
+        s->spec_decode_waiting--;
+        if (g_stop_requested || slot_job_cancelled(slot)) {
+            pthread_cond_broadcast(&s->model_cv);
+            pthread_mutex_unlock(&s->model_mu);
+            if (err && errlen) {
+                snprintf(err, errlen, "%s",
+                         g_stop_requested ? "shutdown requested" : "client disconnected");
+            }
+            return -1;
+        }
+        s->model_busy = true;
+        pthread_mutex_unlock(&s->model_mu);
+        pthread_mutex_lock(&s->inference_mu);
+    }
+    int ntok = ignore_eos
+        ? ds4_session_eval_speculative_argmax_ignoring_eos(
+              slot->session, token, remaining, eos_token, think_mode,
+              toks, toks_cap, err, errlen)
+        : ds4_session_eval_speculative(
+              slot->session, token, remaining, eos_token,
+              temperature, top_k, top_p, min_p, rng,
+              toks, toks_cap, err, errlen);
+    if (s->batched_mode) {
+        pthread_mutex_unlock(&s->inference_mu);
+        pthread_mutex_lock(&s->model_mu);
+        s->model_busy = false;
+        pthread_cond_broadcast(&s->model_cv);
+        pthread_mutex_unlock(&s->model_mu);
+    }
+    return ntok;
+}
+
 static int server_eval_token(server *s, server_slot *slot, int token,
                              char *err, size_t errlen) {
     int accepted[2], count;
@@ -14090,23 +14134,16 @@ decode_again:
         int toks[17];
         int ntok = 0;
         const int block_start = ds4_session_pos(slot->session);
-        if (!s->batched_mode &&
+        if ((!s->batched_mode || ds4_engine_is_qwen35(s->engine)) &&
             ds4_engine_mtp_draft_tokens(s->engine) > 1 &&
             getenv("DS4_MTP_SPEC_DISABLE") == NULL)
         {
-            if (j->req.ignore_eos) {
-                ntok = ds4_session_eval_speculative_argmax_ignoring_eos(
-                    slot->session, token, max_tokens - completion,
-                    eos_token, j->req.think_mode,
-                    toks, (int)(sizeof(toks) / sizeof(toks[0])),
-                    err, sizeof(err));
-            } else {
-                ntok = ds4_session_eval_speculative(
-                    slot->session, token, max_tokens - completion,
-                    eos_token, temperature, top_k, top_p, min_p, &rng,
-                    toks, (int)(sizeof(toks) / sizeof(toks[0])),
-                    err, sizeof(err));
-            }
+            ntok = server_eval_qwen35_speculative(
+                s, slot, token, max_tokens - completion,
+                eos_token, j->req.ignore_eos, j->req.think_mode,
+                temperature, top_k, top_p, min_p, &rng,
+                toks, (int)(sizeof(toks) / sizeof(toks[0])),
+                err, sizeof(err));
             if (ntok < 0) {
                 finish = "error";
                 break;
@@ -16127,7 +16164,11 @@ int main(int argc, char **argv) {
                    server_prefill_quantum_for(&s, false),
                    server_prefill_quantum_for(&s, true),
                    server_decode_coalesce_us());
-        if (ds4_engine_mtp_draft_tokens(engine) > 1 && !s.qwen4_batch_mtp) {
+        if (ds4_engine_mtp_draft_tokens(engine) > 1 && ds4_engine_is_qwen35(engine)) {
+            server_log(DS4_LOG_DEFAULT,
+                       "ds4-server: Qwen3.5 adaptive MTP enabled across %d parallel sessions",
+                       s.slot_count);
+        } else if (ds4_engine_mtp_draft_tokens(engine) > 1 && !s.qwen4_batch_mtp) {
             server_log(DS4_LOG_DEFAULT,
                        "ds4-server: MTP speculative decoding is disabled while native session batching is active");
         }

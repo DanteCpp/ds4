@@ -40888,7 +40888,7 @@ ds4_context_memory ds4_context_memory_estimate_with_prefill_mode(
     if (ds4_backend_uses_graph(backend) && ds4_model_is_qwen35()) {
         m.prefill_cap = prefill_chunk ? prefill_chunk : 256u;
         m.raw_cap = ctx;
-        m.raw_bytes = (uint64_t)ctx * 36u * 1024u;
+        m.raw_bytes = (uint64_t)ctx * 18u * 1088u;
         m.scratch_bytes = (uint64_t)260u << 20;
         m.total_bytes = m.raw_bytes + m.scratch_bytes;
         return m;
@@ -63476,7 +63476,7 @@ ds4_context_memory ds4_context_memory_estimate_with_prefill_mode(
     if (ds4_backend_uses_graph(backend) && ds4_model_is_qwen35()) {
         m.prefill_cap = prefill_chunk ? prefill_chunk : 256u;
         m.raw_cap = ctx;
-        m.raw_bytes = (uint64_t)ctx * 36u * 1024u;
+        m.raw_bytes = (uint64_t)ctx * 18u * 1088u;
         m.scratch_bytes = (uint64_t)260u << 20;
         m.total_bytes = m.raw_bytes + m.scratch_bytes;
         return m;

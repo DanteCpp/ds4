@@ -5,6 +5,8 @@
 #define DS4_Q35_NLAYERS   32u
 #define DS4_Q35_VOCAB     248320u
 #define DS4_Q35_MAX_DRAFT 3u
+/* Q8_0 KV cache: 4 KV heads x (256 int8 + 8 fp16 scales = 272 bytes) = 1088 bytes/token per K or V. */
+#define DS4_Q35_KV_TOK_BYTES (4u * 68u * 4u)
 
 static const float *session_sampling_logits(ds4_session *s, const float *raw,
                                             const int *extra_tokens, int extra_len);
@@ -262,7 +264,7 @@ static bool ds4_qwen35_session_alloc(ds4_session *s, int ctx_size) {
     size_t need = 0;
     const size_t gdn_state_sz = Q35A(32u * 128u * 128u * 4u) + Q35A(3u * 8192u * 4u);
     need += 24u * gdn_state_sz * (qe->has_mtp ? (1u + DS4_Q35_MAX_DRAFT) : 1u);
-    need += (8u + (qe->has_mtp ? 1u : 0u)) * 2u * Q35A((size_t)qs->ctx_size * 1024u * 2u);
+    need += (8u + (qe->has_mtp ? 1u : 0u)) * 2u * Q35A((size_t)qs->ctx_size * DS4_Q35_KV_TOK_BYTES);
     size_t scratch = 0;
     if (qe->wave == 64u && !getenv("DS4_Q35_ONLINE"))
         scratch = (size_t)(DS4_Q35_MAX_DRAFT + 1u) * 16u * ((qs->ctx_size + 63u) / 64u) * 65u * 16u;
@@ -312,8 +314,8 @@ static bool ds4_qwen35_session_alloc(ds4_session *s, int ctx_size) {
     qs->state_bytes = qs->used;
     for (unsigned i = 0; i < DS4_Q35_NLAYERS + (qe->has_mtp ? 1u : 0u); i++) {
         if (i != DS4_Q35_NLAYERS && i % 4u != 3u) continue;
-        qs->state[i] = q35_reserve(qs, (size_t)qs->ctx_size * 1024u * 2u);
-        qs->history[i] = q35_reserve(qs, (size_t)qs->ctx_size * 1024u * 2u);
+        qs->state[i] = q35_reserve(qs, (size_t)qs->ctx_size * DS4_Q35_KV_TOK_BYTES);
+        qs->history[i] = q35_reserve(qs, (size_t)qs->ctx_size * DS4_Q35_KV_TOK_BYTES);
     }
     if (scratch) qs->scores_tmp = q35_reserve(qs, scratch);
     qs->x = q35_reserve(qs, (size_t)cap * qe->width * 4u);
@@ -340,7 +342,7 @@ static bool ds4_qwen35_session_alloc(ds4_session *s, int ctx_size) {
     qs->scale = q35_reserve(qs, (size_t)qe->width * 4u);
     memcpy(q35_mapped(qs, qs->scale), tensor_data(&s->engine->model, qe->final_norm), (size_t)qe->width * 4u);
 
-    fprintf(stderr, "ds4: Qwen3.5 session workspace: %.1f MiB (ctx %u, FP16 KV)\n",
+    fprintf(stderr, "ds4: Qwen3.5 session workspace: %.1f MiB (ctx %u, Q8_0 KV)\n",
             ds4_gpu_tensor_bytes(qs->workspace) / 1048576.0, qs->ctx_size);
     s->qwen35 = qs;
     s->prefill_cap = qs->batch;
@@ -754,8 +756,8 @@ static int ds4_qwen35_session_save_payload(ds4_session *s, FILE *fp, char *err, 
         return 1;
     }
     ds4_q35_payload_hdr hdr = {0};
-    memcpy(hdr.magic, "DS4Q35V1", 8);
-    hdr.version = 1u;
+    memcpy(hdr.magic, "DS4Q35V2", 8);
+    hdr.version = 2u;
     hdr.width = qe->width;
     hdr.position = qs->position;
     hdr.has_mtp = qe->has_mtp ? 1u : 0u;
@@ -770,7 +772,7 @@ static int ds4_qwen35_session_save_payload(ds4_session *s, FILE *fp, char *err, 
         if (fwrite(q35_mapped(qs, qs->state[i]), 1, 32u * 128u * 128u * 4u, fp) != 32u * 128u * 128u * 4u) goto fail;
         if (fwrite(q35_mapped(qs, qs->history[i]), 1, 3u * 8192u * 4u, fp) != 3u * 8192u * 4u) goto fail;
     }
-    const size_t kv_bytes = (size_t)qs->position * 1024u * 2u;
+    const size_t kv_bytes = (size_t)qs->position * DS4_Q35_KV_TOK_BYTES;
     for (unsigned i = 0; i < DS4_Q35_NLAYERS + (qe->has_mtp ? 1u : 0u); i++) {
         if (i != DS4_Q35_NLAYERS && i % 4u != 3u) continue;
         if (kv_bytes && fwrite(q35_mapped(qs, qs->state[i]), 1, kv_bytes, fp) != kv_bytes) goto fail;
@@ -792,7 +794,7 @@ static int ds4_qwen35_session_load_payload(ds4_session *s, FILE *fp, uint64_t pa
     ds4_qwen35_session *qs = s->qwen35;
     ds4_q35_payload_hdr hdr;
     if (!qe || !qs || fread(&hdr, sizeof(hdr), 1, fp) != 1 ||
-        memcmp(hdr.magic, "DS4Q35V1", 8) != 0 || hdr.version != 1u ||
+        memcmp(hdr.magic, "DS4Q35V2", 8) != 0 || hdr.version != 2u ||
         hdr.width != qe->width || hdr.has_mtp != (qe->has_mtp ? 1u : 0u) ||
         hdr.position > qs->ctx_size || hdr.pending_mtp_n > DS4_Q35_MAX_DRAFT) {
         payload_set_err(err, errlen, "incompatible Qwen3.5 disk KV payload");
@@ -813,7 +815,7 @@ static int ds4_qwen35_session_load_payload(ds4_session *s, FILE *fp, uint64_t pa
         if (fread(q35_mapped(qs, qs->state[i]), 1, 32u * 128u * 128u * 4u, fp) != 32u * 128u * 128u * 4u) goto fail;
         if (fread(q35_mapped(qs, qs->history[i]), 1, 3u * 8192u * 4u, fp) != 3u * 8192u * 4u) goto fail;
     }
-    const size_t kv_bytes = (size_t)hdr.position * 1024u * 2u;
+    const size_t kv_bytes = (size_t)hdr.position * DS4_Q35_KV_TOK_BYTES;
     for (unsigned i = 0; i < DS4_Q35_NLAYERS + (qe->has_mtp ? 1u : 0u); i++) {
         if (i != DS4_Q35_NLAYERS && i % 4u != 3u) continue;
         if (kv_bytes && fread(q35_mapped(qs, qs->state[i]), 1, kv_bytes, fp) != kv_bytes) goto fail;

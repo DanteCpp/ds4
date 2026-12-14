@@ -5,11 +5,12 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
 
 layout(local_size_x_id=1) in;
 layout(constant_id=0) const uint OP=0;
 layout(buffer_reference,std430,buffer_reference_align=2) buffer F16 { float16_t v[]; };
-layout(buffer_reference,std430,buffer_reference_align=8) buffer F16V4 { f16vec4 v[]; };
+layout(buffer_reference,std430,buffer_reference_align=4) buffer U32 { uint v[]; };
 layout(buffer_reference,std430,buffer_reference_align=4) buffer F { float v[]; };
 layout(buffer_reference,std430,buffer_reference_align=8) buffer V2 { vec2 v[]; };
 layout(buffer_reference,std430,buffer_reference_align=16) buffer V4 { vec4 v[]; };
@@ -60,11 +61,10 @@ void main() {
         V4(p.y).v[i]=g*sigmoid4(g)*V4(p.w).v[i];
     } else if(OP==3 || OP==4) {
         // Q is interleaved with a 256-wide gate. Only 64 coordinates rotate.
-        // KEY (OP==4) writes directly into the FP16 K cache.
+        // KEY (OP==4) writes directly into the Q8_0 K cache (64 x snorm4x8 + 8 x fp16 scales = 68 u32/head).
         uint base=(t*gl_NumWorkGroups.x+h)*(OP==3 ? 512 : 256);
-        uint dest=OP==3 ? base : ((p.pos+t)*4+h)*256;
         V4 x4=V4(p.x), wv4=V4(p.w);
-        uint b4=base>>2, d4=dest>>2;
+        uint b4=base>>2;
         float ss=0;
         for(uint i=lane;i<64;i+=wave) {
             vec4 v=x4.v[b4+i];
@@ -77,47 +77,96 @@ void main() {
                 float theta=float(p.pos+t)*pow(1e7,-float(lane)/32.0);
                 float a=x.v[base+lane]*w.v[lane]*inv;
                 float b=x.v[base+lane+32]*w.v[lane+32]*inv;
-                y.v[dest+lane]=a*cos(theta)-b*sin(theta);
-                y.v[dest+lane+32]=b*cos(theta)+a*sin(theta);
+                y.v[base+lane]=a*cos(theta)-b*sin(theta);
+                y.v[base+lane+32]=b*cos(theta)+a*sin(theta);
             }
-            for(uint i=16+lane;i<64;i+=wave) y4.v[d4+i]=x4.v[b4+i]*inv*wv4.v[i];
+            for(uint i=16+lane;i<64;i+=wave) y4.v[b4+i]=x4.v[b4+i]*inv*wv4.v[i];
         } else {
+            uint dst=((p.pos+t)*4u+h)*68u;
+            U32 yu=U32(p.y);
             F16 y16=F16(p.y);
-            F16V4 y16v4=F16V4(p.y);
-            if(lane<32) {
-                float theta=float(p.pos+t)*pow(1e7,-float(lane)/32.0);
-                float a=x.v[base+lane]*w.v[lane]*inv;
-                float b=x.v[base+lane+32]*w.v[lane+32]*inv;
-                y16.v[dest+lane]=float16_t(a*cos(theta)-b*sin(theta));
-                y16.v[dest+lane+32]=float16_t(b*cos(theta)+a*sin(theta));
+            for(uint i=lane;i<64u;i+=wave) {
+                vec4 val;
+                if(i<8u) {
+                    uint d=i*4u;
+                    vec4 a=x4.v[b4+i]*wv4.v[i]*inv;
+                    vec4 b=x4.v[b4+i+8u]*wv4.v[i+8u]*inv;
+                    vec4 th=float(p.pos+t)*vec4(
+                        pow(1e7,-float(d+0u)/32.0), pow(1e7,-float(d+1u)/32.0),
+                        pow(1e7,-float(d+2u)/32.0), pow(1e7,-float(d+3u)/32.0));
+                    val=a*cos(th)-b*sin(th);
+                } else if(i<16u) {
+                    uint d=(i-8u)*4u;
+                    vec4 a=x4.v[b4+i-8u]*wv4.v[i-8u]*inv;
+                    vec4 b=x4.v[b4+i]*wv4.v[i]*inv;
+                    vec4 th=float(p.pos+t)*vec4(
+                        pow(1e7,-float(d+0u)/32.0), pow(1e7,-float(d+1u)/32.0),
+                        pow(1e7,-float(d+2u)/32.0), pow(1e7,-float(d+3u)/32.0));
+                    val=b*cos(th)+a*sin(th);
+                } else {
+                    val=x4.v[b4+i]*inv*wv4.v[i];
+                }
+                float m=max(max(abs(val.x),abs(val.y)),max(abs(val.z),abs(val.w)));
+                m=max(m,subgroupShuffleXor(m,1u));
+                m=max(m,subgroupShuffleXor(m,2u));
+                m=max(m,subgroupShuffleXor(m,4u));
+                float16_t s16=float16_t(m);
+                float sf=float(s16);
+                float inv_s=sf>0.0 ? (1.0/sf) : 0.0;
+                yu.v[dst+i]=packSnorm4x8(val*inv_s);
+                if((i&7u)==0u) y16.v[(dst+64u)*2u+(i>>3u)]=s16;
             }
-            for(uint i=16+lane;i<64;i+=wave) y16v4.v[d4+i]=f16vec4(x4.v[b4+i]*inv*wv4.v[i]);
         }
     } else if(OP==10) {
-        // Pack FP32 V projections [count, 4, 256] into the FP16 V cache at pos+t.
-        uint b4=(t*4u+h)*64u, d4=((p.pos+t)*4u+h)*64u;
+        // Pack FP32 V projections [count, 4, 256] into the Q8_0 V cache at pos+t.
+        uint b4=(t*4u+h)*64u, dst=((p.pos+t)*4u+h)*68u;
         V4 x4=V4(p.x);
-        F16V4 y16v4=F16V4(p.y);
-        for(uint i=lane;i<64u;i+=wave) y16v4.v[d4+i]=f16vec4(x4.v[b4+i]);
+        U32 yu=U32(p.y);
+        F16 y16=F16(p.y);
+        for(uint i=lane;i<64u;i+=wave) {
+            vec4 val=x4.v[b4+i];
+            float m=max(max(abs(val.x),abs(val.y)),max(abs(val.z),abs(val.w)));
+            m=max(m,subgroupShuffleXor(m,1u));
+            m=max(m,subgroupShuffleXor(m,2u));
+            m=max(m,subgroupShuffleXor(m,4u));
+            float16_t s16=float16_t(m);
+            float sf=float(s16);
+            float inv_s=sf>0.0 ? (1.0/sf) : 0.0;
+            yu.v[dst+i]=packSnorm4x8(val*inv_s);
+            if((i&7u)==0u) y16.v[(dst+64u)*2u+(i>>3u)]=s16;
+        }
     } else if(OP==5) {
-        // Online softmax over FP16 KV cache, no score matrix. Four Q heads share each KV head.
-        uint q=(t*16+h)*512;
-        float acc[8], query[8];
-        for(uint j=0;j<256/wave;j++) { acc[j]=0; query[j]=x.v[q+lane+j*wave]; }
-        F16 k16=F16(p.w), v16=F16(p.z);
-        float m=-3.4e38, sum=0;
-        for(uint k=0;k<=p.pos+t;k++) {
-            uint kv=(k*4+h/4)*256+lane;
-            float s=0;
-            for(uint j=0;j<256/wave;j++) s+=query[j]*float(k16.v[kv+j*wave]);
+        // Online softmax over Q8_0 KV cache, no score matrix. Four Q heads share each KV head.
+        uint q4=(t*16u+h)*128u;
+        V4 x4=V4(p.x), y4=V4(p.y);
+        vec4 acc[2], query[2];
+        uint steps=64u/wave;
+        for(uint j=0u;j<steps;j++) { acc[j]=vec4(0.0); query[j]=x4.v[q4+lane+j*wave]; }
+        U32 ku=U32(p.w), vu=U32(p.z);
+        F16 ks=F16(p.w), vs=F16(p.z);
+        float m=-3.4e38, sum=0.0;
+        for(uint k=0u;k<=p.pos+t;k++) {
+            uint kv=(k*4u+(h>>2u))*68u;
+            uint kvs=(kv+64u)*2u;
+            float s=0.0;
+            for(uint j=0u;j<steps;j++) {
+                uint i=lane+j*wave;
+                vec4 kv4=unpackSnorm4x8(ku.v[kv+i])*float(ks.v[kvs+(i>>3u)]);
+                s+=dot(query[j],kv4);
+            }
             s=subgroupAdd(s)*(1.0/16.0);
             float next=max(m,s), a=exp(m-next), b=exp(s-next);
-            for(uint j=0;j<256/wave;j++) acc[j]=a*acc[j]+b*float(v16.v[kv+j*wave]);
+            for(uint j=0u;j<steps;j++) {
+                uint i=lane+j*wave;
+                vec4 vv4=unpackSnorm4x8(vu.v[kv+i])*float(vs.v[kvs+(i>>3u)]);
+                acc[j]=a*acc[j]+b*vv4;
+            }
             sum=a*sum+b; m=next;
         }
-        for(uint j=0;j<256/wave;j++) {
+        float inv=1.0/sum;
+        for(uint j=0u;j<steps;j++) {
             uint i=lane+j*wave;
-            y.v[(t*16+h)*256+i]=acc[j]/sum*sigmoid(x.v[q+256+i]);
+            y4.v[(t*16u+h)*64u+i]=(acc[j]*inv)*sigmoid4(x4.v[q4+64u+i]);
         }
     } else if(OP==9) {
         // Snapshot conv history after step p.pos (0, 1, or 2) of a multi-token verify batch.
