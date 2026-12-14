@@ -9,8 +9,10 @@
 #extension GL_KHR_shader_subgroup_shuffle : require
 
 // Grouped-query attention over Q8_0 KV cache (4 Q heads per KV head, head_dim=256, 68 u32/head):
-// PASS==5: single-pass fused FlashAttention prefill (WG=512: 8 waves x 2 tokens = 16 tokens/WG,
-//          all 4 GQA heads in parallel per wave via 16-lane sub-groups, BK=16 in 8.5 KiB LDS).
+// PASS==5: single-pass fused FlashAttention prefill (WG=512: 8 waves x 2 tokens = 16 tokens/WG).
+//          8 lanes/Q-head (32 dims/lane) maps 2 tokens x 4 GQA heads directly across each 64-lane
+//          wave (1 token/lane, 3-step reduce8). Dequantizes Q8_0 -> f16vec4 once on LDS load and
+//          runs 4-key packed f16vec2 QK/PV FMAs with FP32 softmax and FP32 running accumulators.
 // PASS==3: multi-token shared-KV splitKV decode/verify (shares each Q8_0 KV load across TC tokens).
 // PASS==4: mergeKV reduction + output sigmoid gate.
 layout(local_size_x_id = 1) in;
@@ -25,178 +27,113 @@ layout(push_constant) uniform Args {
     uint pos, count, stride;
 } p;
 
-shared uint Ks[16][64];
-shared uint Vs[16][64];
-shared float16_t Ksc[16][8];
-shared float16_t Vsc[16][8];
+shared f16vec4 Ks[16][64];
+shared f16vec4 Vs[16][64];
 
-float reduce16(float x) {
+float reduce8(float x) {
     x += subgroupShuffleXor(x, 1u);
     x += subgroupShuffleXor(x, 2u);
     x += subgroupShuffleXor(x, 4u);
-    x += subgroupShuffleXor(x, 8u);
     return x;
 }
 
 void flashPrefill() {
     uint tid = gl_LocalInvocationIndex;
-    uint sg = tid >> 6u;    // 0..7 (8 waves per WG)
+    uint sg = tid >> 6u;       // 0..7 (8 waves per WG)
     uint lane = tid & 63u;
-    uint h = lane >> 4u;    // 0..3: all 4 GQA heads in parallel
-    uint sub = lane & 15u;  // 0..15: 16 lanes per Q head (4 x vec4 = 16 dims)
+    uint t_in_wg = sg * 2u + (lane >> 5u); // 0..15 (2 tokens per wave)
+    uint h = (lane >> 3u) & 3u;            // 0..3 (4 GQA heads)
+    uint sub = lane & 7u;                  // 0..7 (8 lanes/head, 8 x f16vec4 = 32 dims/lane)
     uint t0 = gl_WorkGroupID.x * 16u;
-    uint ta = t0 + sg;
-    uint tb = t0 + sg + 8u;
+    uint tok = t0 + t_in_wg;
     uint g = gl_WorkGroupID.y;
-    bool va = ta < p.count;
-    bool vb = tb < p.count;
-    uint qa_row = ta * 16u + g * 4u + h;
-    uint qb_row = tb * 16u + g * 4u + h;
+    bool valid = tok < p.count;
+    uint q_row = tok * 16u + g * 4u + h;
 
     const float SCALE = 1.4426950408889634 / 16.0;
-    vec4 qa0 = va ? V(p.q).v[qa_row * 128u + sub] * SCALE       : vec4(0.0);
-    vec4 qa1 = va ? V(p.q).v[qa_row * 128u + sub + 16u] * SCALE : vec4(0.0);
-    vec4 qa2 = va ? V(p.q).v[qa_row * 128u + sub + 32u] * SCALE : vec4(0.0);
-    vec4 qa3 = va ? V(p.q).v[qa_row * 128u + sub + 48u] * SCALE : vec4(0.0);
-    vec4 qb0 = vb ? V(p.q).v[qb_row * 128u + sub] * SCALE       : vec4(0.0);
-    vec4 qb1 = vb ? V(p.q).v[qb_row * 128u + sub + 16u] * SCALE : vec4(0.0);
-    vec4 qb2 = vb ? V(p.q).v[qb_row * 128u + sub + 32u] * SCALE : vec4(0.0);
-    vec4 qb3 = vb ? V(p.q).v[qb_row * 128u + sub + 48u] * SCALE : vec4(0.0);
-
-    vec4 aa0 = vec4(0.0), aa1 = vec4(0.0), aa2 = vec4(0.0), aa3 = vec4(0.0);
-    vec4 ab0 = vec4(0.0), ab1 = vec4(0.0), ab2 = vec4(0.0), ab3 = vec4(0.0);
-    float ma = -3.4e38, la = 0.0;
-    float mb = -3.4e38, lb = 0.0;
+    f16vec4 qv[8];
+    vec4 acc[8];
+    [[unroll]] for (uint j = 0u; j < 8u; j++) {
+        qv[j] = valid ? f16vec4(V(p.q).v[q_row * 128u + sub + j * 8u] * SCALE) : f16vec4(0.0);
+        acc[j] = vec4(0.0);
+    }
+    float m = -3.4e38, l = 0.0;
 
     uint max_k = p.pos + min(t0 + 16u, p.count);
-    uint lim_a = p.pos + ta + 1u;
-    uint lim_b = p.pos + tb + 1u;
+    uint lim = p.pos + tok + 1u;
     U32 kbuf = U32(p.k), vbuf = U32(p.v);
     F16 ksc = F16(p.k), vsc = F16(p.v);
-    uint b0 = sub >> 3u;
+    uint lane_blk = lane >> 3u;
 
-    [[dont_unroll]] for (uint k0 = 0; k0 < max_k; k0 += 16u) {
-        // 512 threads load 16 x 64 uint + 16 x 8 fp16 scales = 2 uint loads per thread.
-        [[unroll]] for (uint z = 0; z < 2; z++) {
+    [[dont_unroll]] for (uint k0 = 0u; k0 < max_k; k0 += 16u) {
+        [[unroll]] for (uint z = 0u; z < 2u; z++) {
             uint r = sg + z * 8u;
             uint kk = k0 + r;
             if (kk < max_k) {
                 uint base = (kk * 4u + g) * 68u;
-                Ks[r][lane] = kbuf.v[base + lane];
-                Vs[r][lane] = vbuf.v[base + lane];
-                if (lane < 8u) {
-                    Ksc[r][lane] = ksc.v[(base + 64u) * 2u + lane];
-                    Vsc[r][lane] = vsc.v[(base + 64u) * 2u + lane];
-                }
+                float16_t ks = ksc.v[(base + 64u) * 2u + lane_blk];
+                float16_t vs = vsc.v[(base + 64u) * 2u + lane_blk];
+                Ks[r][lane] = f16vec4(unpackSnorm4x8(kbuf.v[base + lane])) * ks;
+                Vs[r][lane] = f16vec4(unpackSnorm4x8(vbuf.v[base + lane])) * vs;
             }
         }
         barrier();
-        if (va && vb && k0 + 16u <= lim_a) {
-            // Fast interior path: both tokens attend all 16 keys; share every K/V LDS read!
-            [[unroll]] for (uint dk0 = 0; dk0 < 16u; dk0 += 4u) {
-                float sa[4], sb[4];
-                [[unroll]] for (uint u = 0; u < 4u; u++) {
+        if (valid && k0 + 16u <= lim) {
+            [[dont_unroll]] for (uint dk0 = 0u; dk0 < 16u; dk0 += 4u) {
+                float sc[4];
+                [[unroll]] for (uint u = 0u; u < 4u; u++) {
                     uint row = dk0 + u;
-                    vec4 k0v = unpackSnorm4x8(Ks[row][sub])       * float(Ksc[row][b0]);
-                    vec4 k1v = unpackSnorm4x8(Ks[row][sub + 16u]) * float(Ksc[row][b0 + 2u]);
-                    vec4 k2v = unpackSnorm4x8(Ks[row][sub + 32u]) * float(Ksc[row][b0 + 4u]);
-                    vec4 k3v = unpackSnorm4x8(Ks[row][sub + 48u]) * float(Ksc[row][b0 + 6u]);
-                    sa[u] = reduce16(dot(qa0, k0v) + dot(qa1, k1v) + dot(qa2, k2v) + dot(qa3, k3v));
-                    sb[u] = reduce16(dot(qb0, k0v) + dot(qb1, k1v) + dot(qb2, k2v) + dot(qb3, k3v));
+                    f16vec2 dp = f16vec2(0.0);
+                    [[unroll]] for (uint j = 0u; j < 8u; j++) {
+                        f16vec4 kv = Ks[row][sub + j * 8u];
+                        dp += qv[j].xy * kv.xy + qv[j].zw * kv.zw;
+                    }
+                    sc[u] = reduce8(float(dp.x) + float(dp.y));
                 }
-                float na = max(ma, max(max(sa[0], sa[1]), max(sa[2], sa[3])));
-                float ala = exp2(ma - na);
-                float wa0 = exp2(sa[0] - na), wa1 = exp2(sa[1] - na), wa2 = exp2(sa[2] - na), wa3 = exp2(sa[3] - na);
-                ma = na;
-                la = ala * la + (wa0 + wa1 + wa2 + wa3);
-
-                float nb = max(mb, max(max(sb[0], sb[1]), max(sb[2], sb[3])));
-                float alb = exp2(mb - nb);
-                float wb0 = exp2(sb[0] - nb), wb1 = exp2(sb[1] - nb), wb2 = exp2(sb[2] - nb), wb3 = exp2(sb[3] - nb);
-                mb = nb;
-                lb = alb * lb + (wb0 + wb1 + wb2 + wb3);
-
-                vec4 v0 = unpackSnorm4x8(Vs[dk0 + 0u][sub]) * float(Vsc[dk0 + 0u][b0]);
-                vec4 v1 = unpackSnorm4x8(Vs[dk0 + 1u][sub]) * float(Vsc[dk0 + 1u][b0]);
-                vec4 v2 = unpackSnorm4x8(Vs[dk0 + 2u][sub]) * float(Vsc[dk0 + 2u][b0]);
-                vec4 v3 = unpackSnorm4x8(Vs[dk0 + 3u][sub]) * float(Vsc[dk0 + 3u][b0]);
-                aa0 = ala * aa0 + wa0 * v0 + wa1 * v1 + wa2 * v2 + wa3 * v3;
-                ab0 = alb * ab0 + wb0 * v0 + wb1 * v1 + wb2 * v2 + wb3 * v3;
-
-                v0 = unpackSnorm4x8(Vs[dk0 + 0u][sub + 16u]) * float(Vsc[dk0 + 0u][b0 + 2u]);
-                v1 = unpackSnorm4x8(Vs[dk0 + 1u][sub + 16u]) * float(Vsc[dk0 + 1u][b0 + 2u]);
-                v2 = unpackSnorm4x8(Vs[dk0 + 2u][sub + 16u]) * float(Vsc[dk0 + 2u][b0 + 2u]);
-                v3 = unpackSnorm4x8(Vs[dk0 + 3u][sub + 16u]) * float(Vsc[dk0 + 3u][b0 + 2u]);
-                aa1 = ala * aa1 + wa0 * v0 + wa1 * v1 + wa2 * v2 + wa3 * v3;
-                ab1 = alb * ab1 + wb0 * v0 + wb1 * v1 + wb2 * v2 + wb3 * v3;
-
-                v0 = unpackSnorm4x8(Vs[dk0 + 0u][sub + 32u]) * float(Vsc[dk0 + 0u][b0 + 4u]);
-                v1 = unpackSnorm4x8(Vs[dk0 + 1u][sub + 32u]) * float(Vsc[dk0 + 1u][b0 + 4u]);
-                v2 = unpackSnorm4x8(Vs[dk0 + 2u][sub + 32u]) * float(Vsc[dk0 + 2u][b0 + 4u]);
-                v3 = unpackSnorm4x8(Vs[dk0 + 3u][sub + 32u]) * float(Vsc[dk0 + 3u][b0 + 4u]);
-                aa2 = ala * aa2 + wa0 * v0 + wa1 * v1 + wa2 * v2 + wa3 * v3;
-                ab2 = alb * ab2 + wb0 * v0 + wb1 * v1 + wb2 * v2 + wb3 * v3;
-
-                v0 = unpackSnorm4x8(Vs[dk0 + 0u][sub + 48u]) * float(Vsc[dk0 + 0u][b0 + 6u]);
-                v1 = unpackSnorm4x8(Vs[dk0 + 1u][sub + 48u]) * float(Vsc[dk0 + 1u][b0 + 6u]);
-                v2 = unpackSnorm4x8(Vs[dk0 + 2u][sub + 48u]) * float(Vsc[dk0 + 2u][b0 + 6u]);
-                v3 = unpackSnorm4x8(Vs[dk0 + 3u][sub + 48u]) * float(Vsc[dk0 + 3u][b0 + 6u]);
-                aa3 = ala * aa3 + wa0 * v0 + wa1 * v1 + wa2 * v2 + wa3 * v3;
-                ab3 = alb * ab3 + wb0 * v0 + wb1 * v1 + wb2 * v2 + wb3 * v3;
-            }
-        } else {
-            if (va && k0 < lim_a) {
-                uint kend = min(16u, lim_a - k0);
-                for (uint dk = 0; dk < kend; dk++) {
-                    float s = reduce16(
-                        dot(qa0, unpackSnorm4x8(Ks[dk][sub])       * float(Ksc[dk][b0])) +
-                        dot(qa1, unpackSnorm4x8(Ks[dk][sub + 16u]) * float(Ksc[dk][b0 + 2u])) +
-                        dot(qa2, unpackSnorm4x8(Ks[dk][sub + 32u]) * float(Ksc[dk][b0 + 4u])) +
-                        dot(qa3, unpackSnorm4x8(Ks[dk][sub + 48u]) * float(Ksc[dk][b0 + 6u])));
-                    float next = max(ma, s), al = exp2(ma - next), w = exp2(s - next);
-                    ma = next; la = al * la + w;
-                    aa0 = al * aa0 + w * (unpackSnorm4x8(Vs[dk][sub])       * float(Vsc[dk][b0]));
-                    aa1 = al * aa1 + w * (unpackSnorm4x8(Vs[dk][sub + 16u]) * float(Vsc[dk][b0 + 2u]));
-                    aa2 = al * aa2 + w * (unpackSnorm4x8(Vs[dk][sub + 32u]) * float(Vsc[dk][b0 + 4u]));
-                    aa3 = al * aa3 + w * (unpackSnorm4x8(Vs[dk][sub + 48u]) * float(Vsc[dk][b0 + 6u]));
+                float nmax = max(m, max(max(sc[0], sc[1]), max(sc[2], sc[3])));
+                float al = exp2(m - nmax);
+                float w0 = exp2(sc[0] - nmax), w1 = exp2(sc[1] - nmax);
+                float w2 = exp2(sc[2] - nmax), w3 = exp2(sc[3] - nmax);
+                m = nmax;
+                l = al * l + (w0 + w1 + w2 + w3);
+                float16_t h0 = float16_t(w0), h1 = float16_t(w1);
+                float16_t h2 = float16_t(w2), h3 = float16_t(w3);
+                [[unroll]] for (uint j = 0u; j < 8u; j++) {
+                    uint col = sub + j * 8u;
+                    f16vec4 v0 = Vs[dk0 + 0u][col], v1 = Vs[dk0 + 1u][col];
+                    f16vec4 v2 = Vs[dk0 + 2u][col], v3 = Vs[dk0 + 3u][col];
+                    f16vec2 lo = h0 * v0.xy + h1 * v1.xy + h2 * v2.xy + h3 * v3.xy;
+                    f16vec2 hi = h0 * v0.zw + h1 * v1.zw + h2 * v2.zw + h3 * v3.zw;
+                    acc[j] = al * acc[j] + vec4(lo, hi);
                 }
             }
-            if (vb && k0 < lim_b) {
-                uint kend = min(16u, lim_b - k0);
-                for (uint dk = 0; dk < kend; dk++) {
-                    float s = reduce16(
-                        dot(qb0, unpackSnorm4x8(Ks[dk][sub])       * float(Ksc[dk][b0])) +
-                        dot(qb1, unpackSnorm4x8(Ks[dk][sub + 16u]) * float(Ksc[dk][b0 + 2u])) +
-                        dot(qb2, unpackSnorm4x8(Ks[dk][sub + 32u]) * float(Ksc[dk][b0 + 4u])) +
-                        dot(qb3, unpackSnorm4x8(Ks[dk][sub + 48u]) * float(Ksc[dk][b0 + 6u])));
-                    float next = max(mb, s), al = exp2(mb - next), w = exp2(s - next);
-                    mb = next; lb = al * lb + w;
-                    ab0 = al * ab0 + w * (unpackSnorm4x8(Vs[dk][sub])       * float(Vsc[dk][b0]));
-                    ab1 = al * ab1 + w * (unpackSnorm4x8(Vs[dk][sub + 16u]) * float(Vsc[dk][b0 + 2u]));
-                    ab2 = al * ab2 + w * (unpackSnorm4x8(Vs[dk][sub + 32u]) * float(Vsc[dk][b0 + 4u]));
-                    ab3 = al * ab3 + w * (unpackSnorm4x8(Vs[dk][sub + 48u]) * float(Vsc[dk][b0 + 6u]));
+        } else if (valid && k0 < lim) {
+            uint kend = min(16u, lim - k0);
+            for (uint dk = 0u; dk < kend; dk++) {
+                f16vec2 dp = f16vec2(0.0);
+                [[unroll]] for (uint j = 0u; j < 8u; j++) {
+                    f16vec4 kv = Ks[dk][sub + j * 8u];
+                    dp += qv[j].xy * kv.xy + qv[j].zw * kv.zw;
                 }
+                float s = reduce8(float(dp.x) + float(dp.y));
+                float next = max(m, s), al = exp2(m - next), w = exp2(s - next);
+                m = next; l = al * l + w;
+                [[unroll]] for (uint j = 0u; j < 8u; j++)
+                    acc[j] = al * acc[j] + w * vec4(Vs[dk][sub + j * 8u]);
             }
         }
         barrier();
     }
-    if (va) {
-        float inv = 1.0 / la;
-        V(p.out_data).v[qa_row * 64u + sub]       = (aa0 * inv) * (1.0 / (1.0 + exp(-V(p.q).v[qa_row * 128u + 64u + sub])));
-        V(p.out_data).v[qa_row * 64u + sub + 16u] = (aa1 * inv) * (1.0 / (1.0 + exp(-V(p.q).v[qa_row * 128u + 64u + sub + 16u])));
-        V(p.out_data).v[qa_row * 64u + sub + 32u] = (aa2 * inv) * (1.0 / (1.0 + exp(-V(p.q).v[qa_row * 128u + 64u + sub + 32u])));
-        V(p.out_data).v[qa_row * 64u + sub + 48u] = (aa3 * inv) * (1.0 / (1.0 + exp(-V(p.q).v[qa_row * 128u + 64u + sub + 48u])));
-    }
-    if (vb) {
-        float inv = 1.0 / lb;
-        V(p.out_data).v[qb_row * 64u + sub]       = (ab0 * inv) * (1.0 / (1.0 + exp(-V(p.q).v[qb_row * 128u + 64u + sub])));
-        V(p.out_data).v[qb_row * 64u + sub + 16u] = (ab1 * inv) * (1.0 / (1.0 + exp(-V(p.q).v[qb_row * 128u + 64u + sub + 16u])));
-        V(p.out_data).v[qb_row * 64u + sub + 32u] = (ab2 * inv) * (1.0 / (1.0 + exp(-V(p.q).v[qb_row * 128u + 64u + sub + 32u])));
-        V(p.out_data).v[qb_row * 64u + sub + 48u] = (ab3 * inv) * (1.0 / (1.0 + exp(-V(p.q).v[qb_row * 128u + 64u + sub + 48u])));
+    if (valid) {
+        float inv = 1.0 / l;
+        [[unroll]] for (uint j = 0u; j < 8u; j++) {
+            vec4 gate = V(p.q).v[q_row * 128u + 64u + sub + j * 8u];
+            V(p.out_data).v[q_row * 64u + sub + j * 8u] = (acc[j] * inv) * (1.0 / (1.0 + exp(-gate)));
+        }
     }
 }
 
-// Each wave reads a 64-token FP16 KV block once for 2 GQA heads across TC verify tokens (1..4).
+// Each wave reads a 64-token Q8_0 KV block once for 2 GQA heads across TC verify tokens (1..4).
 void splitKV() {
     uint lane = gl_SubgroupInvocationID;
     uint block = gl_WorkGroupID.x;
